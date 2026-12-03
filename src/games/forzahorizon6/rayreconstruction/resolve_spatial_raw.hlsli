@@ -1,5 +1,5 @@
 // forzahorizon6-rr: current-frame spatial reconstruction used by the RTGI
-// temporal-filter replacements (High 0xAF4E3D44; Medium 0x95FA8898).
+// temporal-filter replacement (fh6_rtgi_temporal_filter, High and Medium).
 //
 // Faithful port of the original pass's per-pixel paths with all cross-frame
 // state removed: the material single-sample path and the 3x3 normal/depth-

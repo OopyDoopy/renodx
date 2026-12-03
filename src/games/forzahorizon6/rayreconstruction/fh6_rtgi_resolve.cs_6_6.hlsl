@@ -1,4 +1,4 @@
-// resolve_0x019CE131 — High RTGI_Resolve, draw 5441.
+// fh6_rtgi_resolve — High RTGI_Resolve, draw 5441.
 // Faithful pointwise replacement: preserves the game's depth rejection,
 // packed-normal decode, CoCg reconstruction, and normal-lobe contribution.
 

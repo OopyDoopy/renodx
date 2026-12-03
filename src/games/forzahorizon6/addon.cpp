@@ -10,7 +10,9 @@
 #include <array>
 #include <atomic>
 #include <iomanip>
+#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <sstream>
 
 #define DEBUG_LEVEL_0
@@ -32,7 +34,7 @@
 #include "../../utils/swapchain.hpp"
 #include "./prism/prism.hpp"
 #include "./prism/prism_ui.hpp"
-#include "./denoise.hpp"
+#include "./patcher/rtgi_patcher.hpp"
 #include "./guides.hpp"
 #include "./nvngx_responsivity.hpp"
 #include "./sl_rr.hpp"
@@ -72,17 +74,7 @@ constexpr std::array<std::array<float, 4>, 3> WARM_WHITE_PRISM_MATRIX = {{
   {{0.015750915f, 0.096747212f, 1.010492802f, 0.f}},
 }};
 
-renodx::mods::shader::CustomShaders custom_shaders = [] {
-  renodx::mods::shader::CustomShaders shaders = {__ALL_CUSTOM_SHADERS};
-  std::erase_if(shaders, [](const auto& shader) {
-    return std::ranges::any_of(denoise::bypasses, [&shader](const auto& bypass) {
-      return std::ranges::any_of(bypass.replacements, [&shader](const auto& replacement) {
-        return shader.first == replacement.hash;
-      });
-    });
-  });
-  return shaders;
-}();
+renodx::mods::shader::CustomShaders custom_shaders = {__ALL_CUSTOM_SHADERS};
 
 const std::string build_date = __DATE__;
 const std::string build_time = __TIME__;
@@ -154,11 +146,12 @@ void ApplyRrState() {
     responsivity::value.store(rr_responsivity_setting);
   }
   guides::enabled.store(active);
-  denoise::SetEnabled(denoise::kTemporalFilterHighHash, bypass_high);
-  denoise::SetEnabled(denoise::kResolveHighHash, bypass_high);
-  denoise::SetEnabled(denoise::kTemporalFilterMediumHash, bypass_medium);
-  denoise::SetEnabled(denoise::kUpscale2xMediumHash, bypass_medium);
-  denoise::SetEnabled(denoise::kSpatialFilterDiskHash, bypass_high || bypass_medium);
+  {
+    std::unique_lock lock(rtgi_patcher::state.mutex);
+    rtgi_patcher::state.enabled_tier_mask = static_cast<uint8_t>(
+        (bypass_high ? rtgi_patcher::HIGH_TIER_MASK : 0u) | (bypass_medium ? rtgi_patcher::MEDIUM_TIER_MASK : 0u));
+  }
+  rtgi_patcher::Reconcile();
 }
 
 int GetPrismMatrixSource() {
@@ -1092,7 +1085,7 @@ void OnInitRayReconstructionDevice(reshade::api::device* device) {
 
   rr_device.store(device);
   rr_nvidia_d3d12_device.store(true);
-  denoise::OnInitDevice(device);
+  rtgi_patcher::OnInitDevice(device);
   ApplyRrState();
 }
 
@@ -1133,13 +1126,21 @@ void OnBindPipeline(
   }
   renodx::utils::pipeline::GetPipelineInfo(pipeline, [](const renodx::utils::pipeline::PipelineInfo& info) {
     for (const auto& shader : info.shader_details) {
-      if (shader.shader_hash == denoise::kTemporalFilterHighHash
-          || shader.shader_hash == denoise::kResolveHighHash) {
-        high_gi.bound.store(true);
-      }
-      if (shader.shader_hash == denoise::kTemporalFilterMediumHash) {
-        medium_gi.bound.store(true);
-      }
+      rtgi_patcher::shader_roles.if_contains(shader.shader_hash, [](const auto& entry) {
+        const auto& [shader_hash, role] = entry;
+        switch (role) {
+          case rtgi_patcher::Role::TEMPORAL_FILTER_HIGH:
+          case rtgi_patcher::Role::RESOLVE_HIGH:
+            high_gi.bound.store(true);
+            break;
+          case rtgi_patcher::Role::TEMPORAL_FILTER_MEDIUM:
+            medium_gi.bound.store(true);
+            break;
+          case rtgi_patcher::Role::SPATIAL_FILTER_DISK:
+          case rtgi_patcher::Role::UPSCALE_2X_MEDIUM:
+            break;
+        }
+      });
     }
   });
 }
@@ -1240,7 +1241,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       }
     }
   }
-  denoise::Use(fdw_reason);
+  rtgi_patcher::Use(fdw_reason);
   guides::Use(fdw_reason);
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
   renodx::utils::random::Use(fdw_reason);
