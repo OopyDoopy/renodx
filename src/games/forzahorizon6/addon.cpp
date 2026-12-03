@@ -137,7 +137,8 @@ void ApplyRrState() {
   const bool active = RrActive();
   const bool bypass_high = active && high_gi.active;
   const bool bypass_medium = active && medium_gi.active;
-  sl_rr::SetInitInjection(rr_enable_setting != 0.f);
+  // Keep kFeatureDLSS_RR requested at slInit so Streamline maps sl.dlss_d for
+  // mid-session toggles; no NGX DLSS-D instance is created while redirect is off.
   sl_rr::SetRuntimeLoad(active);
   sl_rr::SetRrRedirect(active);
   responsivity::enabled.store(active);

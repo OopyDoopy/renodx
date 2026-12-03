@@ -236,11 +236,11 @@ inline void* FetchRrFunction(const char* name, int& result_out) {
 // never asks for RR itself).
 inline std::atomic<bool> runtime_load_attempted{false};
 inline void ServiceRuntimeLoad() {
-  if (runtime_load_attempted.exchange(true)) return;
   if (!GetRuntimeLoad() || real_sl_is_feature_loaded == nullptr
       || real_sl_set_feature_loaded == nullptr) {
     return;
   }
+  if (runtime_load_attempted.exchange(true)) return;
   bool loaded = false;
   if (real_sl_is_feature_loaded(sl::kFeatureDLSS_RR, loaded) == sl::Result::eOk && !loaded) {
     real_sl_set_feature_loaded(sl::kFeatureDLSS_RR, true);
