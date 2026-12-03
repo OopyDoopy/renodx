@@ -1,4 +1,4 @@
-// upscale2x_0x4067B14C: Medium RTGI_Upscale2x guided resolve bypass.
+// fh6_rtgi_upscale2x: Medium RTGI_Upscale2x guided resolve bypass.
 //
 // Original: 16x8 pass over a 6x10 shared-memory tile that upsamples the
 // half-res radiance pair (t22/t23) to the full-res resolve feed by blending

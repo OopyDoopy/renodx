@@ -1,4 +1,4 @@
-// spatialfilter_0x480011D5: RTGI_SpatialFilter_Disk bypass.
+// fh6_rtgi_spatial_filter_disk: RTGI_SpatialFilter_Disk bypass.
 //
 // This replacement forwards the current radiance pair while preserving the
 // target's depth guard, hash-jittered sampling coordinate, and thread swizzle.
