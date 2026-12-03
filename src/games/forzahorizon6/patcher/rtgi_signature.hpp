@@ -44,7 +44,11 @@ struct ResourceBinding {
   uint32_t lower_bound = 0u;
   uint32_t upper_bound = 0u;
 
-  bool operator==(const ResourceBinding&) const = default;
+  // Avoid MSVC STL's _Find_vectorized static assertion for 16-byte trivially equality-comparable structs.
+  constexpr bool operator==(const ResourceBinding& other) const {
+    return res_type == other.res_type && space == other.space
+        && lower_bound == other.lower_bound && upper_bound == other.upper_bound;
+  }
 };
 
 struct Target {
