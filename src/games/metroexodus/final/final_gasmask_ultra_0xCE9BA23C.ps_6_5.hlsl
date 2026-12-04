@@ -1,4 +1,6 @@
 #define USE_GASMASK
+#define OVERLAY_MASK t7
+#define OVERLAY_MASK_NORMAL t8
 #include "./tonemap.hlsli"
 
 #if 0

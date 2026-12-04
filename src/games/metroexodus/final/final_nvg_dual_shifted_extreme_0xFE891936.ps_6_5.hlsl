@@ -1,5 +1,7 @@
 #define USE_NVG_DUAL
 #define USE_SHIFTED_LUT
+#define OVERLAY_MASK t6
+#define OVERLAY_MASK_NORMAL t7
 #include "./tonemap.hlsli"
 
 #if 0

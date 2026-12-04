@@ -60,13 +60,17 @@ Texture2D<min16float4> t2 : register(t2);
 
 #if defined(USE_NVG_DUAL) && !defined(USE_GASMASK) && !defined(USE_SHIFTED_LUT)
 Texture2D<float4> t3 : register(t3);
+
+Texture2D<float> t4 : register(t4);
+
+Texture2D<min16float4> t5 : register(t5);
 #else
 Texture3D<min16float4> t3 : register(t3);
-#endif
 
 Texture2D<float4> t4 : register(t4);
 
 Texture2D<float> t5 : register(t5);
+#endif
 
 Texture2D<min16float4> t6 : register(t6);
 
@@ -179,7 +183,7 @@ float3 ImprovedBloom(float3 color, float2 uv, inout float ui_blend1) {
 #elif defined(USE_SHIFTED_LUT)
   Texture2D<min16float4> texture1 = t5;
   Texture2D<float4> texture2 = t4;
-#elif defined(USE_NO_LUT)
+#elif defined(USE_NO_LUT) || (defined(USE_NVG_DUAL) && !defined(USE_GASMASK))
   Texture2D<min16float4> texture1 = t5;
   Texture2D<float4> texture2 = t3;
 #else
@@ -306,111 +310,35 @@ float3 ImprovedLUTSample(float3 color, float mid_gray = 0.18f) {
   return lut_corrected;
 }
 
-float3 ApplyGasMask(float3 tonemapped_srgb, float2 uv) {
-#if defined(USE_NO_LUT) || defined(USE_SHIFTED_LUT)
-  float4 _905 = t6.Sample(s5, uv);
-  float4 _910 = t7.Sample(s5, uv);
-#elif !defined(USE_LOW)
-  float4 _905 = t7.Sample(s5, uv);
-  float4 _910 = t8.Sample(s5, uv);
-#else
-  float4 _905 = t5.Sample(s5, uv);
-  float4 _910 = t6.Sample(s5, uv);
-#endif
+// Overlay textures per variant come from the OVERLAY_* defines
+float3 ApplyGoggle(float3 tonemapped_srgb, float4 goggle, float tint_weight) {
+  float2 xy = goggle.xy - 0.5f;
+  float3 normal = float3(xy, 1.0f) * rsqrt(dot(float3(xy, 1.0f), float3(xy, 1.0f)));
+  float specular = (dot(-cb_misc_272.xyz, normal) * 0.5f) + 1.0f;
+  float3 tint = saturate(cb_misc_288.xyz);
+  float spec_intensity = ((1.0f - goggle.w) * goggle.w) * max(specular * specular, 0.25f);
+  float3 lit = (goggle.w * goggle.w) * (spec_intensity + goggle.xyz) * min(tint, dot(tint, tint_weight.xxx));
+  return lit + ((1.0f - goggle.w) * tonemapped_srgb);
+}
+
+float3 ApplyGasMask(float3 tonemapped_srgb, float4 mask, float4 mask_normal) {
   float _922 = saturate(cb_instance_016.x * 40.0f);
-  float _923 = _922 * _905.w;
-  float _927 = saturate((cb_instance_016.y * _910.w) * _922);
-  float _934 = (_910.x * 0.14000000059604645f) + -0.5699999928474426f;
-  float _935 = (_910.y * 0.14000000059604645f) + -0.5699999928474426f;
+  float _923 = _922 * mask.w;
+  float _927 = saturate((cb_instance_016.y * mask_normal.w) * _922);
+  float _934 = (mask_normal.x * 0.14000000059604645f) + -0.5699999928474426f;
+  float _935 = (mask_normal.y * 0.14000000059604645f) + -0.5699999928474426f;
   float _937 = rsqrt(dot(float3(_934, _935, 1.0f), float3(_934, _935, 1.0f)));
-  float _949 = (dot(float3((-0.0f - cb_misc_272.x), (-0.0f - cb_misc_272.y), (-0.0f - cb_misc_272.z)), float3((_937 * _934), (_937 * _935), _937)) * 0.5f) + 1.0f;
+  float _949 = (dot(-cb_misc_272.xyz, float3((_937 * _934), (_937 * _935), _937)) * 0.5f) + 1.0f;
   float _957 = saturate(cb_misc_288.x);
-  float _976 = (saturate((_923 * 2.0f) + (_927 * (_910.w - _923))) * _923) * (min(_957, (dot(float3(_957, saturate(cb_misc_288.y), saturate(cb_misc_288.z)), float3(0.5f, 0.5f, 0.5f)) * 0.30000001192092896f)) + 0.10000000149011612f);
-  float _981 = ((_905.w * _905.w) * _923) * _976;
+  float _976 = (saturate((_923 * 2.0f) + (_927 * (mask_normal.w - _923))) * _923) * (min(_957, (dot(float3(_957, saturate(cb_misc_288.y), saturate(cb_misc_288.z)), float3(0.5f, 0.5f, 0.5f)) * 0.30000001192092896f)) + 0.10000000149011612f);
+  float _981 = ((mask.w * mask.w) * _923) * _976;
   float _983 = 1.0f - (_923 * _923);
   float _990 = _976 * ((saturate(max((_949 * _949), 0.25f)) * 0.4999999701976776f) + 0.4000000059604645f);
-  float _994 = (_990 * ((((((_910.z * 0.14000000059604645f) + -0.07000000029802322f) * _910.w) * _927) + (_923 * _905.x)) + _981)) + (_983 * tonemapped_srgb.x);
-  float _995 = (_990 * ((((((_910.w * 0.14000000059604645f) + -0.07000000029802322f) * _910.w) * _927) + (_923 * _905.y)) + _981)) + (_983 * tonemapped_srgb.y);
-  float _996 = (_990 * ((((_910.z * _910.w) * _927) + (_923 * _905.z)) + _981)) + (_983 * tonemapped_srgb.z);
+  float _994 = (_990 * ((((((mask_normal.z * 0.14000000059604645f) + -0.07000000029802322f) * mask_normal.w) * _927) + (_923 * mask.x)) + _981)) + (_983 * tonemapped_srgb.x);
+  float _995 = (_990 * ((((((mask_normal.w * 0.14000000059604645f) + -0.07000000029802322f) * mask_normal.w) * _927) + (_923 * mask.y)) + _981)) + (_983 * tonemapped_srgb.y);
+  float _996 = (_990 * ((((mask_normal.z * mask_normal.w) * _927) + (_923 * mask.z)) + _981)) + (_983 * tonemapped_srgb.z);
   return float3(_994, _995, _996);
 }
-
-#ifndef USE_LOW
-#ifdef USE_NVG
-float3 ApplyNVG(float3 tonemapped_srgb, float2 uv) {
-#if defined(USE_NO_LUT)
-  float4 nvg = t6.Sample(s5, uv);
-#elif defined(USE_GASMASK)
-  float4 nvg = t9.Sample(s5, uv);
-#else
-  float4 nvg = t7.Sample(s5, uv);
-#endif
-  float nx = nvg.x + -0.5f;
-  float ny = nvg.y + -0.5f;
-  float nlen = rsqrt(dot(float3(nx, ny, 1.0f), float3(nx, ny, 1.0f)));
-  float specular = (dot(float3((-0.0f - cb_misc_272.x), (-0.0f - cb_misc_272.y), (-0.0f - cb_misc_272.z)), float3(nx * nlen, ny * nlen, nlen)) * 0.5f) + 1.0f;
-  float alpha = nvg.w;
-  float one_minus_alpha = 1.0f - alpha;
-  float spec_intensity = (one_minus_alpha * alpha) * max(specular * specular, 0.25f);
-  float spec_r = saturate(cb_misc_288.x);
-  float spec_g = saturate(cb_misc_288.y);
-  float spec_b = saturate(cb_misc_288.z);
-  float spec_avg = dot(float3(spec_r, spec_g, spec_b), float3(0.25f, 0.25f, 0.25f)) * 0.5f;
-  float alpha_sq = alpha * alpha;
-  float r = ((alpha_sq * (spec_intensity + nvg.x)) * min(spec_r, spec_avg)) + (one_minus_alpha * tonemapped_srgb.x);
-  float g = ((alpha_sq * (spec_intensity + nvg.y)) * min(spec_g, spec_avg)) + (one_minus_alpha * tonemapped_srgb.y);
-  float b = ((alpha_sq * (spec_intensity + nvg.z)) * min(spec_b, spec_avg)) + (one_minus_alpha * tonemapped_srgb.z);
-  return float3(r, g, b);
-}
-#endif
-
-#ifdef USE_NVG_DUAL
-float3 ApplyNVGDual(float3 tonemapped_srgb, float2 uv) {
-  // Inner goggle (t6)
-#if defined(USE_GASMASK) && !defined(USE_NO_LUT)
-  float4 inner = t9.Sample(s5, uv);
-#else
-  float4 inner = t6.Sample(s5, uv);
-#endif
-  float ix = inner.x + -0.5f;
-  float iy = inner.y + -0.5f;
-  float ilen = rsqrt(dot(float3(ix, iy, 1.0f), float3(ix, iy, 1.0f)));
-  float light_x = -0.0f - cb_misc_272.x;
-  float light_y = -0.0f - cb_misc_272.y;
-  float light_z = -0.0f - cb_misc_272.z;
-  float spec_i = (dot(float3(light_x, light_y, light_z), float3(ix * ilen, iy * ilen, ilen)) * 0.5f) + 1.0f;
-  float i_alpha_comp = 1.0f - inner.w;
-  float i_spec_intensity = (i_alpha_comp * inner.w) * max(spec_i * spec_i, 0.25f);
-  float spec_r = saturate(cb_misc_288.x);
-  float spec_g = saturate(cb_misc_288.y);
-  float spec_b = saturate(cb_misc_288.z);
-  float spec_avg_inner = dot(float3(spec_r, spec_g, spec_b), float3(0.25f, 0.25f, 0.25f)) * 0.5f;
-  float i_alpha_sq = inner.w * inner.w;
-  // Outer goggle ring (t7)
-#if defined(USE_GASMASK) && !defined(USE_NO_LUT)
-  float4 outer = t10.Sample(s5, uv);
-#else
-  float4 outer = t7.Sample(s5, uv);
-#endif
-  float ox = outer.x + -0.5f;
-  float oy = outer.y + -0.5f;
-  float olen = rsqrt(dot(float3(ox, oy, 1.0f), float3(ox, oy, 1.0f)));
-  float spec_o = (dot(float3(light_x, light_y, light_z), float3(ox * olen, oy * olen, olen)) * 0.5f) + 1.0f;
-  float o_alpha_comp = 1.0f - outer.w;
-  float o_spec_intensity = (o_alpha_comp * outer.w) * max(spec_o * spec_o, 0.25f);
-  float spec_avg_outer = dot(float3(spec_r, spec_g, spec_b), float3(0.15f, 0.15f, 0.15f)) * 0.25f;
-  float o_alpha_sq = outer.w * outer.w;
-  // Blend: outer over (inner over tonemapped scene)
-  float r = (o_alpha_sq * (o_spec_intensity + outer.x)) * min(spec_r, spec_avg_outer)
-            + o_alpha_comp * ((i_alpha_sq * (i_spec_intensity + inner.x)) * min(spec_r, spec_avg_inner) + i_alpha_comp * tonemapped_srgb.x);
-  float g = (o_alpha_sq * (o_spec_intensity + outer.y)) * min(spec_g, spec_avg_outer)
-            + o_alpha_comp * ((i_alpha_sq * (i_spec_intensity + inner.y)) * min(spec_g, spec_avg_inner) + i_alpha_comp * tonemapped_srgb.y);
-  float b = (o_alpha_sq * (o_spec_intensity + outer.z)) * min(spec_b, spec_avg_outer)
-            + o_alpha_comp * ((i_alpha_sq * (i_spec_intensity + inner.z)) * min(spec_b, spec_avg_inner) + i_alpha_comp * tonemapped_srgb.z);
-  return float3(r, g, b);
-}
-#endif
-#endif  // ifndef USE_LOW
 
 float4 RenoDX(float3 input_color, float2 uv, float ui_blend2) {
   float ui_blend1 = 0.0f;
@@ -443,22 +371,19 @@ float4 RenoDX(float3 input_color, float2 uv, float ui_blend2) {
     // tonemapped_linear = untonemapped_linear_contrasted;
   }
 
-#ifdef USE_GASMASK
-  float3 tonemapped_srgb = renodx::color::srgb::EncodeSafe(tonemapped_linear);
-  float3 gas_mask_applied = ApplyGasMask(tonemapped_srgb, uv);
-  tonemapped_linear = renodx::color::srgb::DecodeSafe(gas_mask_applied);
+#if defined(OVERLAY_GOGGLE) || defined(OVERLAY_GOGGLE_OUTER) || defined(OVERLAY_MASK)
+  // Inner goggle, outer goggle, gas mask on top.
+  float3 overlay_srgb = renodx::color::srgb::EncodeSafe(tonemapped_linear);
+#ifdef OVERLAY_GOGGLE
+  overlay_srgb = ApplyGoggle(overlay_srgb, OVERLAY_GOGGLE.Sample(s5, uv), 0.125f);
 #endif
-
-#ifdef USE_NVG
-  float3 tonemapped_srgb_nvg = renodx::color::srgb::EncodeSafe(tonemapped_linear);
-  float3 nvg_applied = ApplyNVG(tonemapped_srgb_nvg, uv);
-  tonemapped_linear = renodx::color::srgb::DecodeSafe(nvg_applied);
+#ifdef OVERLAY_GOGGLE_OUTER
+  overlay_srgb = ApplyGoggle(overlay_srgb, OVERLAY_GOGGLE_OUTER.Sample(s5, uv), 0.0375f);
 #endif
-
-#ifdef USE_NVG_DUAL
-  float3 tonemapped_srgb_nvg_dual = renodx::color::srgb::EncodeSafe(tonemapped_linear);
-  float3 nvg_dual_applied = ApplyNVGDual(tonemapped_srgb_nvg_dual, uv);
-  tonemapped_linear = renodx::color::srgb::DecodeSafe(nvg_dual_applied);
+#ifdef OVERLAY_MASK
+  overlay_srgb = ApplyGasMask(overlay_srgb, OVERLAY_MASK.Sample(s5, uv), OVERLAY_MASK_NORMAL.Sample(s5, uv));
+#endif
+  tonemapped_linear = renodx::color::srgb::DecodeSafe(overlay_srgb);
 #endif
 
   float3 sanitized_tonemapped_linear =
@@ -477,7 +402,10 @@ float4 RenoDX(float3 input_color, float2 uv, float ui_blend2) {
   float scale = ComputeReinhardSmoothClampScale(tonemapped_linear_gamut_compressed, mid_gray_adjusted, 1.f);
   float3 tonemapped_linear_scaled = tonemapped_linear_gamut_compressed * scale;
 
-  float mid_gray_lut_adjusted = renodx::color::srgb::DecodeSafe(VanillaLUTSample(renodx::color::srgb::Encode(mid_gray_adjusted)).x);
+  // Luminance, floored as the grading divides by it
+  float mid_gray_lut_adjusted = max(
+      renodx::color::y::from::BT709(renodx::color::srgb::DecodeSafe(VanillaLUTSample(renodx::color::srgb::Encode(mid_gray_adjusted)))),
+      0.0001f);
 
   float3 lut_input = renodx::color::srgb::EncodeSafe(tonemapped_linear_scaled);
   float3 lut_output = ImprovedLUTSample(lut_input, mid_gray_adjusted);
@@ -517,6 +445,11 @@ float4 RenoDX(float3 input_color, float2 uv, float ui_blend2) {
 
   display_mapped_bt709 = ProcessGammaCorrection(display_mapped_bt709);
 
+  // Desaturate shadows below 0.25 nits
+  float shadow_y = renodx::color::y::from::BT709(display_mapped_bt709);
+  float shadow_chroma = sqrt(saturate(shadow_y * RENODX_DIFFUSE_WHITE_NITS / 0.25f));
+  display_mapped_bt709 = lerp(shadow_y, display_mapped_bt709, shadow_chroma);
+
   display_mapped_bt709 *= (RENODX_DIFFUSE_WHITE_NITS / RENODX_GRAPHICS_WHITE_NITS);
 
 #ifdef USE_LOW
@@ -524,11 +457,12 @@ float4 RenoDX(float3 input_color, float2 uv, float ui_blend2) {
 #else
   float4 ui_color_gamma = t1.SampleLevel(s6, uv, 0.0f);
 #endif
+  // Gamut conversion on linear values
+  float3 ui_color_linear = renodx::color::srgb::DecodeSafe(ui_color_gamma.xyz);
   if (RENODX_GAMMA_CORRECTION_UI == 1) {
-    float3 ui_color_linear = renodx::color::srgb::DecodeSafe(ui_color_gamma.xyz);
-    ui_color_linear.xyz = renodx::color::correct::GammaSafe(ui_color_linear);
-    ui_color_gamma.xyz = renodx::color::srgb::EncodeSafe(ui_color_linear);
+    ui_color_linear = renodx::color::correct::GammaSafe(ui_color_linear);
   }
+  ui_color_gamma.xyz = renodx::color::srgb::EncodeSafe(renodx::color::bt2020::from::BT709(ui_color_linear));
 
   // apply Neutwo under UI
   // float y_in = renodx::color::y::from::BT709(display_mapped_bt709);
@@ -540,7 +474,6 @@ float4 RenoDX(float3 input_color, float2 uv, float ui_blend2) {
   // display_mapped_bt709 = renodx::color::correct::Luminance(display_mapped_bt709, y_in, y_out);
 
   float3 scene_color_linear = max(0, renodx::color::bt2020::from::BT709(display_mapped_bt709));
-  ui_color_gamma.xyz = renodx::color::bt2020::from::BT709(ui_color_gamma.xyz);
 
   float3 scene_color_gamma = renodx::color::srgb::EncodeSafe(scene_color_linear);
 
@@ -551,7 +484,12 @@ float4 RenoDX(float3 input_color, float2 uv, float ui_blend2) {
 #else
   _937 = (((((((ui_blend1 * 2.0f) + ui_blend2) * 0.5f) + 0.5f) + cb_misc_704.x) * 0.008331298828125f) + 0.008331298828125f) * (frac(sin(dot(float2((cb_misc_576.w + uv.x), (cb_misc_576.w + uv.y)), float2(12.989800453186035f, 78.23300170898438f))) * 43758.546875f) + -0.5f);
 #endif
-  scene_color_gamma = _937 + renodx::math::SqrtSafe(((cb_misc_272.w * (2.700000047683716f - scene_color_gamma)) + scene_color_gamma));
+  // Some variants have no white-out fade
+#ifdef USE_NO_FADE
+  scene_color_gamma = renodx::math::SqrtSafe(scene_color_gamma);
+#else
+  scene_color_gamma = renodx::math::SqrtSafe(((cb_misc_272.w * (2.700000047683716f - scene_color_gamma)) + scene_color_gamma));
+#endif
   // scene_color_gamma = _937 + renodx::color::srgb::EncodeSafe(scene_color_gamma);
 
   float3 composited_color_gamma = max(renodx::color::bt2020::from::BT709(6.103519990574569e-05f).x, (((scene_color_gamma * scene_color_gamma) * ui_color_gamma.a) + ui_color_gamma.xyz));
@@ -569,7 +507,8 @@ float4 RenoDX(float3 input_color, float2 uv, float ui_blend2) {
     composited_color_linear *= renodx::math::DivideSafe(RENODX_PEAK_WHITE_NITS, max_channel, 1.f);  // Clamp UI or Videos
   }
 
-  float3 pq_color = renodx::color::pq::EncodeSafe(composited_color_linear, 1.f);
+  // Game's 8-bit dither scaled to 10-bit PQ steps
+  float3 pq_color = renodx::color::pq::EncodeSafe(composited_color_linear, 1.f) + _937 * (1.f / 1023.f / 0.0125f);
   // float3 pq_color = renodx::color::pq::EncodeSafe(renodx::color::bt2020::from::BT709(lut_output), 100.f);
   float4 output_color = float4(pq_color, 1.f);
   return output_color;
