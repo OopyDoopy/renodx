@@ -1,4 +1,10 @@
 #define USE_NVG_DUAL
+#define OVERLAY_GOGGLE t8
+#define OVERLAY_GOGGLE_OUTER t9
+#define OVERLAY_MASK t6
+#define OVERLAY_MASK_NORMAL t7
+Texture2D<float4> t9 : register(t9);
+Texture2D<float4> t10 : register(t10);
 #include "./tonemap.hlsli"
 
 #if 0
@@ -75,8 +81,6 @@ SamplerState s5 : register(s5);
 SamplerState s6 : register(s6);
 #endif
 
-Texture2D<float4> t9 : register(t9);
-Texture2D<float4> t10 : register(t10);
 
 // DXIL FirstbitHi: returns bit position counting from MSB (leading zeros count)
 uint firstbithigh_msb(int value) { return (value == 0) ? 0xFFFFFFFF : (31u - firstbithigh(value)); }
