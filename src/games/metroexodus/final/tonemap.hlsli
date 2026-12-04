@@ -477,7 +477,10 @@ float4 RenoDX(float3 input_color, float2 uv, float ui_blend2) {
   float scale = ComputeReinhardSmoothClampScale(tonemapped_linear_gamut_compressed, mid_gray_adjusted, 1.f);
   float3 tonemapped_linear_scaled = tonemapped_linear_gamut_compressed * scale;
 
-  float mid_gray_lut_adjusted = renodx::color::srgb::DecodeSafe(VanillaLUTSample(renodx::color::srgb::Encode(mid_gray_adjusted)).x);
+  // Luminance, floored as the grading divides by it
+  float mid_gray_lut_adjusted = max(
+      renodx::color::y::from::BT709(renodx::color::srgb::DecodeSafe(VanillaLUTSample(renodx::color::srgb::Encode(mid_gray_adjusted)))),
+      0.0001f);
 
   float3 lut_input = renodx::color::srgb::EncodeSafe(tonemapped_linear_scaled);
   float3 lut_output = ImprovedLUTSample(lut_input, mid_gray_adjusted);
