@@ -532,11 +532,12 @@ float4 RenoDX(float3 input_color, float2 uv, float ui_blend2) {
 #else
   float4 ui_color_gamma = t1.SampleLevel(s6, uv, 0.0f);
 #endif
+  // Gamut conversion on linear values
+  float3 ui_color_linear = renodx::color::srgb::DecodeSafe(ui_color_gamma.xyz);
   if (RENODX_GAMMA_CORRECTION_UI == 1) {
-    float3 ui_color_linear = renodx::color::srgb::DecodeSafe(ui_color_gamma.xyz);
-    ui_color_linear.xyz = renodx::color::correct::GammaSafe(ui_color_linear);
-    ui_color_gamma.xyz = renodx::color::srgb::EncodeSafe(ui_color_linear);
+    ui_color_linear = renodx::color::correct::GammaSafe(ui_color_linear);
   }
+  ui_color_gamma.xyz = renodx::color::srgb::EncodeSafe(renodx::color::bt2020::from::BT709(ui_color_linear));
 
   // apply Neutwo under UI
   // float y_in = renodx::color::y::from::BT709(display_mapped_bt709);
@@ -548,7 +549,6 @@ float4 RenoDX(float3 input_color, float2 uv, float ui_blend2) {
   // display_mapped_bt709 = renodx::color::correct::Luminance(display_mapped_bt709, y_in, y_out);
 
   float3 scene_color_linear = max(0, renodx::color::bt2020::from::BT709(display_mapped_bt709));
-  ui_color_gamma.xyz = renodx::color::bt2020::from::BT709(ui_color_gamma.xyz);
 
   float3 scene_color_gamma = renodx::color::srgb::EncodeSafe(scene_color_linear);
 
