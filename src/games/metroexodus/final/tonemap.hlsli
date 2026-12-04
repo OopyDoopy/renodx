@@ -517,6 +517,11 @@ float4 RenoDX(float3 input_color, float2 uv, float ui_blend2) {
 
   display_mapped_bt709 = ProcessGammaCorrection(display_mapped_bt709);
 
+  // Desaturate shadows below 0.25 nits
+  float shadow_y = renodx::color::y::from::BT709(display_mapped_bt709);
+  float shadow_chroma = sqrt(saturate(shadow_y * RENODX_DIFFUSE_WHITE_NITS / 0.25f));
+  display_mapped_bt709 = lerp(shadow_y, display_mapped_bt709, shadow_chroma);
+
   display_mapped_bt709 *= (RENODX_DIFFUSE_WHITE_NITS / RENODX_GRAPHICS_WHITE_NITS);
 
 #ifdef USE_LOW
