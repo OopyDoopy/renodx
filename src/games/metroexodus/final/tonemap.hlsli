@@ -559,7 +559,7 @@ float4 RenoDX(float3 input_color, float2 uv, float ui_blend2) {
 #else
   _937 = (((((((ui_blend1 * 2.0f) + ui_blend2) * 0.5f) + 0.5f) + cb_misc_704.x) * 0.008331298828125f) + 0.008331298828125f) * (frac(sin(dot(float2((cb_misc_576.w + uv.x), (cb_misc_576.w + uv.y)), float2(12.989800453186035f, 78.23300170898438f))) * 43758.546875f) + -0.5f);
 #endif
-  scene_color_gamma = _937 + renodx::math::SqrtSafe(((cb_misc_272.w * (2.700000047683716f - scene_color_gamma)) + scene_color_gamma));
+  scene_color_gamma = renodx::math::SqrtSafe(((cb_misc_272.w * (2.700000047683716f - scene_color_gamma)) + scene_color_gamma));
   // scene_color_gamma = _937 + renodx::color::srgb::EncodeSafe(scene_color_gamma);
 
   float3 composited_color_gamma = max(renodx::color::bt2020::from::BT709(6.103519990574569e-05f).x, (((scene_color_gamma * scene_color_gamma) * ui_color_gamma.a) + ui_color_gamma.xyz));
@@ -577,7 +577,8 @@ float4 RenoDX(float3 input_color, float2 uv, float ui_blend2) {
     composited_color_linear *= renodx::math::DivideSafe(RENODX_PEAK_WHITE_NITS, max_channel, 1.f);  // Clamp UI or Videos
   }
 
-  float3 pq_color = renodx::color::pq::EncodeSafe(composited_color_linear, 1.f);
+  // Game's 8-bit dither scaled to 10-bit PQ steps
+  float3 pq_color = renodx::color::pq::EncodeSafe(composited_color_linear, 1.f) + _937 * (1.f / 1023.f / 0.0125f);
   // float3 pq_color = renodx::color::pq::EncodeSafe(renodx::color::bt2020::from::BT709(lut_output), 100.f);
   float4 output_color = float4(pq_color, 1.f);
   return output_color;
