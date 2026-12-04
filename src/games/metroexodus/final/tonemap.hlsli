@@ -60,13 +60,17 @@ Texture2D<min16float4> t2 : register(t2);
 
 #if defined(USE_NVG_DUAL) && !defined(USE_GASMASK) && !defined(USE_SHIFTED_LUT)
 Texture2D<float4> t3 : register(t3);
+
+Texture2D<float> t4 : register(t4);
+
+Texture2D<min16float4> t5 : register(t5);
 #else
 Texture3D<min16float4> t3 : register(t3);
-#endif
 
 Texture2D<float4> t4 : register(t4);
 
 Texture2D<float> t5 : register(t5);
+#endif
 
 Texture2D<min16float4> t6 : register(t6);
 
@@ -179,7 +183,7 @@ float3 ImprovedBloom(float3 color, float2 uv, inout float ui_blend1) {
 #elif defined(USE_SHIFTED_LUT)
   Texture2D<min16float4> texture1 = t5;
   Texture2D<float4> texture2 = t4;
-#elif defined(USE_NO_LUT)
+#elif defined(USE_NO_LUT) || (defined(USE_NVG_DUAL) && !defined(USE_GASMASK))
   Texture2D<min16float4> texture1 = t5;
   Texture2D<float4> texture2 = t3;
 #else
