@@ -1,3 +1,4 @@
+#define USE_NO_FADE
 #define USE_NVG_DUAL
 #define OVERLAY_GOGGLE_OUTER t8
 #define OVERLAY_MASK t6

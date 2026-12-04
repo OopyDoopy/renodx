@@ -1,3 +1,4 @@
+#define USE_NO_FADE
 #define USE_NVG_DUAL
 #define USE_NO_LUT
 #define OVERLAY_MASK t6
