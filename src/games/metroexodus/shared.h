@@ -29,6 +29,7 @@
 #define CUSTOM_FILM_GRAIN_STRENGTH             shader_injection.custom_film_grain
 #define CUSTOM_RANDOM                          shader_injection.custom_random
 #define CUSTOM_VIDEO                           shader_injection.custom_video
+#define CUSTOM_VIDEO_BLACK_FLOOR               0.0727764f
 
 //#define TONEMAP_UNDER_UI                      shader_injection.tonemap_under_ui
 
