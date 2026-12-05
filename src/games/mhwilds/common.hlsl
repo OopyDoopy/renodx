@@ -1,5 +1,5 @@
 #include "./shared.h"
-#include "./psycho_test17_custom.hlsl"
+#include "./prism/prism.hlsl"
 
 float3 AP1toAP0(float3 color) {
   float _387 = mad(color.b, 0.1638689935207367f, mad(color.g, 0.1406790018081665f, (color.r * 0.6954519748687744f)));
@@ -8,6 +8,141 @@ float3 AP1toAP0(float3 color) {
   return float3(_387, _390, _393);
 }
 
+float3 EncodeSDR(float3 color) {
+  if (RENODX_SDR_ENCODING == 0.f) {
+    return renodx::color::srgb::EncodeSafe(color);
+  }
+  if (RENODX_SDR_ENCODING == 1.f) {
+    return renodx::color::gamma::EncodeSafe(color, 2.2f);
+  }
+  return renodx::color::gamma::EncodeSafe(color, 2.4f);
+}
+
+float3 SanitizeGamutInput(float3 color, float3x3 gamut_xyz) {
+  const float3 luminance_weights = gamut_xyz[1];
+  const float luminance = dot(color, luminance_weights);
+
+  [branch]
+  if (luminance >= 0.f) {
+    return color;
+  }
+
+  const float3 positive = max(color, 0.f);
+  const float positive_luminance = dot(positive, luminance_weights);
+  const float scale = positive_luminance / (positive_luminance - luminance);
+  return mad(color - positive, scale, positive);
+}
+
+float3 SanitizeGamutInputBT709(float3 color) {
+  return SanitizeGamutInput(color, renodx::color::BT709_TO_XYZ_MAT);
+}
+
+float3 SanitizeGamutInputBT2020(float3 color) {
+  return SanitizeGamutInput(color, renodx::color::BT2020_TO_XYZ_MAT);
+}
+
+float2 DaylightChromaticityFromKelvin(float kelvin) {
+  float temperature = clamp(kelvin, 4000.f, 25000.f);
+  float inverse_temperature = 1.f / temperature;
+  float inverse_temperature_squared = inverse_temperature * inverse_temperature;
+  float inverse_temperature_cubed = inverse_temperature_squared * inverse_temperature;
+
+  float x = temperature <= 7000.f
+                ? 0.244063f + 99.11f * inverse_temperature + 2967800.f * inverse_temperature_squared - 4607000000.f * inverse_temperature_cubed
+                : 0.237040f + 247.48f * inverse_temperature + 1901800.f * inverse_temperature_squared - 2006400000.f * inverse_temperature_cubed;
+  float y = -3.f * x * x + 2.87f * x - 0.275f;
+
+  return float2(x, y);
+}
+
+float3 ColorTempAdjustment(float3 color) {
+  float kelvin = COLOR_TEMP_KELVIN * 100.f;
+  float target_kelvin = clamp(kelvin > 0.f ? kelvin : 6500.f, 4000.f, 9300.f);
+  if (abs(target_kelvin - 6500.f) < 0.5f) {
+    return color;
+  }
+
+  static const float3x3 BRADFORD_LMS_TO_XYZ_MAT = renodx::math::Invert3x3(renodx::color::XYZ_D65_TO_BRADFORD_LMS_MAT);
+
+  float3 source_white_xyz = renodx::color::xyz::from::xyY(float3(renodx::color::WHITE_POINT_D65, 1.f));
+  float3 target_white_xyz = renodx::color::xyz::from::xyY(float3(DaylightChromaticityFromKelvin(target_kelvin), 1.f));
+
+  float3 source_white_lms = mul(renodx::color::XYZ_D65_TO_BRADFORD_LMS_MAT, source_white_xyz);
+  float3 target_white_lms = mul(renodx::color::XYZ_D65_TO_BRADFORD_LMS_MAT, target_white_xyz);
+
+  float3 color_xyz = renodx::color::xyz::from::BT709(color);
+  float3 color_lms = mul(renodx::color::XYZ_D65_TO_BRADFORD_LMS_MAT, color_xyz);
+  float3 adapted_lms = color_lms * renodx::math::DivideSafe(target_white_lms, max(source_white_lms, float3(1e-6f, 1e-6f, 1e-6f)), float3(1.f, 1.f, 1.f));
+  float3 adapted_xyz = mul(BRADFORD_LMS_TO_XYZ_MAT, adapted_lms);
+
+  return renodx::color::bt709::from::XYZ(adapted_xyz);
+}
+
+float3x3 InvertMatrix(float3x3 matrix) {
+  const float determinant = dot(
+      matrix[0],
+      cross(matrix[1], matrix[2]));
+  const float determinant_rcp = rcp(
+      abs(determinant) > renodx::math::FLT_MIN ? determinant : 1.f);
+
+  return transpose(float3x3(
+      cross(matrix[1], matrix[2]) * determinant_rcp,
+      cross(matrix[2], matrix[0]) * determinant_rcp,
+      cross(matrix[0], matrix[1]) * determinant_rcp));
+}
+
+float3 ApplyPrismToneMap(float3 untonemapped_bt709, float peak_value, int gamut_compression_mode) {
+  float3x3 inset_matrix = PRISM_DEFAULT_INSET;
+  float3x3 outset_matrix = PRISM_DEFAULT_OUTSET;
+  float3x3 inset_to_xyz = PRISM_DEFAULT_INSET_TO_XYZ;
+  if (PRISM_MATRIX_SOURCE == 1.f) {
+    inset_matrix = float3x3(
+        0.635588825f, 0.330627859f, 0.033783328f,
+        0.109389909f, 0.758677542f, 0.131932527f,
+        0.045342881f, 0.145099327f, 0.809557796f);
+    outset_matrix = InvertMatrix(inset_matrix);
+    inset_to_xyz = mul(renodx::color::BT709_TO_XYZ_MAT, outset_matrix);
+  } else if (PRISM_MATRIX_SOURCE == 2.f) {
+    inset_matrix = float3x3(
+        0.553955563f, 0.371146062f, 0.074898378f,
+        0.128478408f, 0.739991872f, 0.131529718f,
+        0.063226231f, 0.162339867f, 0.774433889f);
+    outset_matrix = float3x3(
+        2.044584098f, -1.020098065f, -0.024486042f,
+        -0.337903840f, 1.572255510f, -0.234351670f,
+        -0.096090942f, -0.246299648f, 1.342390607f);
+    inset_to_xyz = float3x3(
+        0.704995980f, 0.097082537f, 0.148377410f,
+        0.186163060f, 0.889734316f, -0.075897376f,
+        -0.092090419f, -0.066430416f, 1.247578602f);
+  }
+  const bool recommended_curve = RENODX_TONE_MAP_CURVE == 0.f;
+  const renodx::tonemap::prism::Config prism_config =
+      renodx::tonemap::prism::config::CreateResolved(
+          peak_value,
+          recommended_curve ? 0.18f : RENODX_TONE_MAP_MID_GRAY_IN,
+          recommended_curve ? 0.18f : RENODX_TONE_MAP_MID_GRAY_OUT,
+          inset_matrix,
+          outset_matrix,
+          inset_to_xyz,
+          1.5f,
+          renodx::tonemap::prism::CONTRAST_FUNCTION_POW,
+          RENODX_TONE_MAP_HIGHLIGHTS,
+          RENODX_TONE_MAP_SHADOWS,
+          (recommended_curve ? 1.16f : 1.f) * RENODX_TONE_MAP_CONTRAST,
+          RENODX_TONE_MAP_SATURATION,
+          RENODX_TONE_MAP_HIGHLIGHT_SATURATION,
+          RENODX_TONE_MAP_BLOWOUT,
+          (recommended_curve ? 0.004f : 0.f) + RENODX_TONE_MAP_FLARE,
+          RENODX_TONE_MAP_HIGHLIGHT_CONTRAST,
+          RENODX_TONE_MAP_SHADOW_CONTRAST,
+          100.f,
+          renodx::tonemap::prism::SHOULDER_CINFINITY_REINHARD,
+          gamut_compression_mode);
+  return renodx::tonemap::prism::BT709(
+      untonemapped_bt709 * RENODX_TONE_MAP_EXPOSURE * (recommended_curve ? 0.32f : 1.f),
+      prism_config);
+}
 float ComputeReinhardSmoothClampScale(float3 untonemapped, float rolloff_start = 0.375f, float output_max = 1.f, float white_clip = 100.f) {
   if (RENODX_TONE_MAP_TYPE == 0.f) return 1.f;
   float peak = renodx::math::Max(untonemapped);
@@ -19,56 +154,6 @@ float ComputeReinhardSmoothClampScale(float3 untonemapped, float rolloff_start =
 
 /// Applies Exponential Roll-Off tonemapping using the maximum channel.
 /// Used to fit the color into a 0–output_max range for SDR LUT compatibility.
-float3 ToneMapMaxCLL(float3 color, float rolloff_start = 0.375f, float output_max = 1.f) {
-  // color = min(color, 100.f);
-  float peak = max(color.r, max(color.g, color.b));
-  peak = min(peak, 100.f);
-  float log_peak = log2(peak);
-
-  // Apply exponential shoulder in log space
-  float log_mapped = renodx::tonemap::ExponentialRollOff(log_peak, log2(rolloff_start), log2(output_max));
-  float scale = exp2(log_mapped - log_peak);  // How much to compress all channels
-
-  return min(output_max, color * scale);
-}
-
-float3 HermiteSplineMaxCLL(float3 color, float tonemap_peak, float white_clip) {
-  float rgb_max = renodx::math::Max(color);
-  float rgb_max_log = log2(rgb_max);
-  float tonemap_peak_log = log2(tonemap_peak);
-
-  float tonemapped_log = renodx::tonemap::HermiteSplineRolloff(rgb_max_log, tonemap_peak_log, log2(white_clip));
-  float tonemapped = exp2(tonemapped_log);
-
-  float scale = renodx::math::DivideSafe(tonemapped, rgb_max, 1.f);
-  return color * scale;
-}
-
-// float3 NeutwoMaxCLL(float3 color, float tonemap_peak, float white_clip) {
-//   float rgb_max = renodx::math::Max(color);
-//   float rgb_max_log = log2(rgb_max);
-//   float tonemap_peak_log = log2(tonemap_peak);
-
-//   float tonemapped_log = renodx::tonemap::Neutwo(rgb_max_log, tonemap_peak_log, log2(white_clip));
-//   float tonemapped = exp2(tonemapped_log);
-
-//   float scale = renodx::math::DivideSafe(tonemapped, rgb_max, 1.f);
-//   return color * scale;
-// }
-
-float3 ReinhardPiecewiseExtendedMaxCLL(float3 color, float rolloff_start, float tonemap_peak, float white_clip) {
-  float rgb_max = renodx::math::Max(color);
-  // float rgb_max = renodx::color::y::from::BT709(color); // by luminance for testing
-  float rgb_max_log = log2(rgb_max);
-  float tonemap_peak_log = log2(tonemap_peak);
-
-  float tonemapped_log = renodx::tonemap::ReinhardPiecewiseExtended(rgb_max_log, log2(white_clip), tonemap_peak_log, log2(rolloff_start));
-  float tonemapped = exp2(tonemapped_log);
-
-  float scale = renodx::math::DivideSafe(tonemapped, rgb_max, 1.f);
-  return color * scale;
-}
-
 // float HDRBoost(float color, float power = 0.20f, float normalization_point = 0.02f) {
 //   const float smoothing = abs(power) * 2.f;
 
@@ -292,115 +377,13 @@ float3 PostTonemapSliders(float3 hdr_color) {
 
 // PsychoTM Beta4 (With N2 Per-Channel -- Neutral) [displaymap only]
 // Basically N2 "By Luminosity"
-float3 psychotm_test4_onlymap(
-    float3 bt709_linear_input,
-    float peak_value = 1000.f / 203.f,
-    float hue_restore = 0.f) {
-  const float kEps = 1e-6f;
-  float3 bt2020 = renodx::color::bt2020::from::BT709(bt709_linear_input * 1.f);  // Used to be exposure, hardcoded to 1.f
-  static const float3x3 XYZ_TO_LMS_2006 = renodx::color::XYZ_TO_STOCKMAN_SHARP_LMS_MAT;
-  static const float3x3 XYZ_FROM_LMS_2006 = renodx::math::Invert3x3(XYZ_TO_LMS_2006);
-
-  // Match BT709WithBT2020 slider behavior for brightness-domain controls.
-  float3 midgray_xyz = renodx::color::xyz::from::BT2020(0.18f);
-  float3 midgray_lms = mul(XYZ_TO_LMS_2006, midgray_xyz);
-  float mid_gray_luminosity = 1.55f * midgray_lms.x + midgray_lms.y;
-
-  float3 color_xyz = renodx::color::xyz::from::BT2020(bt2020);
-  float3 color_lms = mul(XYZ_TO_LMS_2006, color_xyz);
-  float current_luminosity = 1.55f * color_lms.x + color_lms.y;
-  float luminosity = current_luminosity;
-
-  float luminosity_scale = renodx::math::DivideSafe(luminosity, current_luminosity, 1.f);
-  bt2020 *= luminosity_scale;
-
-  // Fixed white basis: D65.
-  float3 lms_raw = mul(XYZ_TO_LMS_2006, renodx::color::xyz::from::BT2020(bt2020));
-  float3 lms_white = mul(XYZ_TO_LMS_2006, renodx::color::xyz::from::BT2020(1.f));
-  float vstar_white = 1.55f * lms_white.x + lms_white.y;
-  float3 midgray_lms_anchor = lms_white * 0.18f;
-
-  float3 lms_raw_source = lms_raw;
-
-  float3 lms = lms_raw;
-
-  // // Fixed white curve: Naka-Rushton to peak, per LMS channel (inline equation).
-  // float3 lms_peak = lms_white * peak_value;
-  // float exponent_tone = max(cone_response_exponent, kEps);
-  // float3 p = max(lms_peak, kEps.xxx);
-  // float3 g = clamp(midgray_lms_anchor, kEps.xxx, p - kEps.xxx);
-  // float3 n = exponent_tone * p / max(p - g, kEps.xxx);
-  // float3 sign_lms = float3(
-  //     lms.x < 0.f ? -1.f : 1.f,
-  //     lms.y < 0.f ? -1.f : 1.f,
-  //     lms.z < 0.f ? -1.f : 1.f);
-  // float3 ax_lms = abs(lms);
-  // float3 sigma_n = pow(g, n - 1.f) * (p - g);
-  // float3 x_n = pow(ax_lms, n);
-  // float3 y = p * (x_n / max(x_n + sigma_n, kEps.xxx));
-  // float3 lms_toned = sign_lms * y;
-
-  // Trying out Per-Channel N2 in LMS
-  float3 lms_peak = lms_white * peak_value;
-  float3 peak = max(lms_peak, kEps.xxx);
-  float3 sign_lms = float3(
-      lms.x < 0.f ? -1.f : 1.f,
-      lms.y < 0.f ? -1.f : 1.f,
-      lms.z < 0.f ? -1.f : 1.f);
-  float3 abs_lms = abs(lms);
-  float3 n2_lms = renodx::tonemap::neutwo::PerChannel(abs_lms, peak);
-  float3 lms_toned = sign_lms * n2_lms;
-
-  // Inline hue-preserve after tonemap.
-  if (hue_restore > 0.f) {
-    float vstar_source = 1.55f * lms.x + lms.y;
-    float vstar_target = 1.55f * lms_toned.x + lms_toned.y;
-    float3 lms_white_source = lms_white * renodx::math::DivideSafe(vstar_source, vstar_white, 0.f);
-    float3 lms_white_target = lms_white * renodx::math::DivideSafe(vstar_target, vstar_white, 0.f);
-    float3 dir_source = lms - lms_white_source;
-    float3 dir_target = lms_toned - lms_white_target;
-    float len_source = length(dir_source);
-    float len_target = length(dir_target);
-    if (len_source > 0.f && len_target > 0.f) {
-      float chroma_scale = renodx::math::DivideSafe(len_target, len_source, 0.f);
-      float3 lms_hue_preserved = lms_white_target + dir_source * chroma_scale;
-      lms_toned = lerp(lms_toned, lms_hue_preserved, hue_restore);
-    }
-  }
-
-  float3 bt2020_toned = renodx::color::bt2020::from::XYZ(mul(XYZ_FROM_LMS_2006, lms_toned));
-  // bt2020_toned = BT2020MapAnyToBoundsLMS(bt2020_toned, 0.f);
-  return renodx::color::bt709::from::BT2020(bt2020_toned);
-}
-
 float3 ProcessDisplayMap(float3 color, float peak, int gamut_compression_mode = 1, float mid_gray_in = 0.18f, float mid_gray_out = 0.18f) {
   float3 outputColor = color;
   if (RENODX_TONE_MAP_TYPE == 1.f) {
-    color = max(0, renodx::color::bt2020::from::BT709(color));
-    outputColor = renodx::tonemap::neutwo::MaxChannel(color, peak);
-    outputColor = renodx::color::bt709::from::BT2020(outputColor);
-    // outputColor = psychotm_test4_onlymap(color, tonemap_peak);
-  } else if (RENODX_TONE_MAP_TYPE == 2.f) {
-    // outputColor = renodx::tonemap::neutwo::MaxChannel(color, tonemap_peak, white_clip);
-    outputColor = renodx::tonemap::psycho::psychotm_test17_customized(
-      color,
-      peak,
-      RENODX_TONE_MAP_EXPOSURE,
-      RENODX_TONE_MAP_HIGHLIGHTS,
-      RENODX_TONE_MAP_SHADOWS,
-      1.0f,
-      RENODX_TONE_MAP_SATURATION,
-      RENODX_TONE_MAP_BLOWOUT,
-      100.f,
-      1.f,
-      1.f,
-      1,
-      RENODX_TONE_MAP_CONTRAST,
-      mid_gray_in,
-      mid_gray_out,
-      1.f,
-      gamut_compression_mode
-    );
+    outputColor = ApplyPrismToneMap(
+        color,
+        peak,
+        gamut_compression_mode);
   }
 
   return outputColor;
@@ -408,10 +391,6 @@ float3 ProcessDisplayMap(float3 color, float peak, int gamut_compression_mode = 
 
 // float3 DisplayMap(float3 color, float white_clip, float mid_gray_in = 0.18f, float mid_gray_out = 0.18f) {
 //   renodx::draw::Config config = renodx::draw::BuildConfig();  // Pulls config values
-
-//   // if (CUSTOM_TONE_MAP_PARAMETERS == 0) {
-//   //   config.swap_chain_scaling_nits = renodx::color::correct::GammaSafe(config.swap_chain_scaling_nits);
-//   // }
 
 //   float peak_nits = config.peak_white_nits / renodx::color::srgb::REFERENCE_WHITE;  // Normalizes peak
 //   float diffuse_white_nits = config.swap_chain_scaling_nits / renodx::color::srgb::REFERENCE_WHITE;  // Normalizes game brightness | swap chain scaling nits because of use in shared.h
@@ -422,15 +401,7 @@ float3 ProcessDisplayMap(float3 color, float peak, int gamut_compression_mode = 
   
 //   float tonemap_peak = peak_nits / diffuse_white_nits;
 
-//   if (CUSTOM_TONE_MAP_PARAMETERS == 0) {
-//     tonemap_peak = renodx::color::correct::GammaSafe(tonemap_peak, true);
-//   }
-
 //   float3 outputColor = ProcessDisplayMap(color, white_clip, tonemap_peak, mid_gray_in, mid_gray_out);
-
-//   if (CUSTOM_TONE_MAP_PARAMETERS == 0) {
-//     outputColor = renodx::color::correct::GammaSafe(outputColor);
-//   }
 
 //   return outputColor;
 // }

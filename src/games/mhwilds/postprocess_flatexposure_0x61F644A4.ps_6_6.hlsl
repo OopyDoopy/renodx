@@ -335,18 +335,6 @@ float4 main(
 
   float _101 = _100 * Exposure;
 
-  // // This should be 1 if 0x4905680A is loaded, since that one handles exposure
-  // float custom_flat_exposure = 1.f;
-
-  // // We check if 0x4905680A has loaded
-  // if (CUSTOM_EXPOSURE_SHADER_DRAW == 0.f) {
-  //   // In case of vanilla
-  //   custom_flat_exposure = 1.f * NormalizeExposure();
-  //   if (CUSTOM_EXPOSURE_TYPE >= 1.f) {
-  //     custom_flat_exposure = FlatExposure();
-  //   }
-  // }
-
   // Lens distortion
   if (_43) {
     float _118 = (screenInverseSize.x * SV_Position.x) + -0.5f;

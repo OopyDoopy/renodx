@@ -64,7 +64,7 @@ OutputSignature main(
   SV_Target_1.z = (_66.z);
   SV_Target_1.w = 1.0f;
 #else
-  SV_Target = OutputTonemap(SV_Position, TEXCOORD, true);
+  SV_Target = OutputTonemapSDR(SV_Position, TEXCOORD);
   SV_Target_1 = SV_Target;
 #endif
 

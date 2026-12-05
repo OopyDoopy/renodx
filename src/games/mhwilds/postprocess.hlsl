@@ -1,7 +1,6 @@
 #ifndef SRC_MHWILDS_POSTPROCESS_HLSL_
 #define SRC_MHWILDS_POSTPROCESS_HLSL_
 #include "./common.hlsl"
-//#include "./psycho_test17_custom.hlsl"
 
 struct LocalExposureInputs {
   float2 screenSize;
@@ -50,63 +49,14 @@ struct LocalExposureInputs {
 //   int2 LELuminanceTextureSize;
 // };
 
-float NormalizeExposure() {
-  return CUSTOM_EXPOSURE_STRENGTH * ((CUSTOM_LUT_EXPOSURE_REVERSE * 5.f) + 1);
-  // return 1.f + CUSTOM_EXPOSURE_STRENGTH;
-}
-
-// float PickExposure(float vanilla, float autoexposure = 1.f) {
-//   float normalizedCustomExposure = NormalizeExposure();
-//   float standard = vanilla * normalizedCustomExposure;
-//   float custom = standard;
-//   if (CUSTOM_EXPOSURE_TYPE == 1.f) {
-//     custom = CUSTOM_FLAT_EXPOSURE_DEFAULT * normalizedCustomExposure;
-//     //return 50.f * autoexposure * normalizedCustomExposure;
-//   }
-//   // return vanilla * normalizedCustomExposure;
-
-//   return lerp(standard, custom, 0.5f);
-// }
-
 // We process it ourselves
 bool ProcessSDRVanilla() {
   return RENODX_TONE_MAP_TYPE == 0.f;
 }
 
-// float3 PickExposure(float3 vanilla, float autoexposure = 1.f) {
-//   return float3(PickExposure(vanilla.r, autoexposure),
-//                 PickExposure(vanilla.g, autoexposure),
-//                 PickExposure(vanilla.b, autoexposure));
-// }
-
-float FlatExposure(float fixed = CUSTOM_FLAT_EXPOSURE_DEFAULT) {
-  float normalizedCustomExposure = NormalizeExposure();
-
-  return fixed * normalizedCustomExposure;
-}
-
 float3 CustomLUTColor(float3 ap1_input, float3 ap1_output) {
-  float ap1_input_y = renodx::color::y::from::AP1(ap1_input);
-  float ap1_output_y = renodx::color::y::from::AP1(ap1_output);
-  float3 new_color;
-  // float vanilla_exposure = renodx::math::DivideSafe(ap1_output_y, ap1_input_y, 0);
-  new_color = lerp(
-      ap1_input * (renodx::math::DivideSafe(ap1_output_y, ap1_input_y, 0)),
-      ap1_output,
-      CUSTOM_LUT_COLOR_STRENGTH);
-
-  if (CUSTOM_LUT_EXPOSURE_REVERSE > 0.f) {
-    new_color = lerp(
-                    ap1_input,
-                    ap1_output * (renodx::math::DivideSafe(ap1_input_y, ap1_output_y, 0)),
-                    CUSTOM_LUT_COLOR_STRENGTH)
-                * 7.f;
-    new_color = renodx::color::bt709::from::AP1(new_color);
-    new_color = renodx::color::grade::Contrast(new_color, 1.3f, 0.5f);
-    new_color = renodx::color::ap1::from::BT709(new_color);
-    // new_color = renodx::color::ap1::clamp::b(new_color);
-  }
-  return new_color;
+  // multiplying input by 4.f aligns with the exposure reduction the tonemapper needs to perform post-LUT
+  return lerp(ap1_input * 4.f, ap1_output, CUSTOM_LUT_STRENGTH);
 }
 
 // Encode linear AP1 to log space (matching the LUT encoding)
@@ -138,8 +88,137 @@ float3 DecodeLogAcesVec(float3 log_color) {
   return float3(DecodeLogAces(log_color.r), DecodeLogAces(log_color.g), DecodeLogAces(log_color.b));
 }
 
-// Sample multiple LUTs with blending and color matrix transform
-// Uses RenoDX Sample() which includes strength/scaling support
+float3 CompensateGradingZeroInputOffset(
+    float3 graded,
+    float3 source,
+    float3 grading_zero_output,
+    float half_weight_stops) {
+  // Split the grading output at zero into a shared RGB offset and its
+  // unequal-channel residual.
+  const float common_offset = max(renodx::math::Min(grading_zero_output), 0.f);
+  const float3 channel_residual = grading_zero_output - common_offset;
+
+  // Express the relative linear-light RMS source level in units of the chosen
+  // half-weight level.
+  const float source_magnitude = sqrt(dot(source, source) / 3.f);
+  const float source_to_common_offset =
+      renodx::math::DivideSafe(source_magnitude, common_offset, 0.f);
+  const float source_half_weight_units =
+      source_to_common_offset * exp2(half_weight_stops);
+
+  // Approximate exp2(-x), matching x = 0, 1, and 2 exactly at weights 1,
+  // 1/2, and 1/4.
+  const float source_release_denominator =
+      1.f + 0.5f * source_half_weight_units * (1.f + source_half_weight_units);
+
+  // Reduce compensation when the zero-input output contains unequal-channel
+  // structure; never subtract that residual.
+  const float common_offset_squared_magnitude = 3.f * common_offset * common_offset;
+  const float compensation_weight = renodx::math::DivideSafe(
+      common_offset_squared_magnitude,
+      source_release_denominator
+          * (common_offset_squared_magnitude + dot(channel_residual, channel_residual)),
+      0.f);
+
+  // Subtract one bounded scalar, preserving channel differences and keeping
+  // every channel at or above its source.
+  const float removable_common_offset =
+      max(renodx::math::Min(graded - source), 0.f);
+  const float offset_compensation = min(
+      common_offset * compensation_weight,
+      removable_common_offset);
+  return graded - offset_compensation;
+}
+
+float3 SampleMHWLUTTetrahedral(Texture3D<float4> lut, float3 color) {
+  uint lut_width;
+  uint lut_size;
+  uint lut_depth;
+  lut.GetDimensions(lut_width, lut_size, lut_depth);
+
+  const float size = (float)lut_size;
+  const float3 coordinates = saturate(color) * (size - 1.f);
+  const float3 point0_float = min(floor(coordinates), size - 2.f);
+  const int3 point0 = (int3)point0_float;
+  const float3 fraction = coordinates - point0_float;
+
+  int3 offset0 = int3(0, 0, 0);
+  int3 offset1 = int3(0, 0, 0);
+  int3 offset2 = int3(1, 1, 1);
+  int3 offset3 = int3(1, 1, 1);
+  float3 sorted;
+
+  if (fraction.r > fraction.g) {
+    if (fraction.g > fraction.b) {
+      offset1.r = 1;
+      offset2.b = 0;
+      sorted = fraction.rgb;
+    } else if (fraction.r > fraction.b) {
+      offset1.r = 1;
+      offset2.g = 0;
+      sorted = fraction.rbg;
+    } else {
+      offset1.b = 1;
+      offset2.g = 0;
+      sorted = fraction.brg;
+    }
+  } else {
+    if (fraction.g <= fraction.b) {
+      offset1.b = 1;
+      offset2.r = 0;
+      sorted = fraction.bgr;
+    } else if (fraction.r >= fraction.b) {
+      offset1.g = 1;
+      offset2.b = 0;
+      sorted = fraction.grb;
+    } else {
+      offset1.g = 1;
+      offset2.r = 0;
+      sorted = fraction.gbr;
+    }
+  }
+
+  const float3 texel0 = lut.Load(int4(point0 + offset0, 0)).rgb;
+  const float3 texel1 = lut.Load(int4(point0 + offset1, 0)).rgb;
+  const float3 texel2 = lut.Load(int4(point0 + offset2, 0)).rgb;
+  const float3 texel3 = lut.Load(int4(point0 + offset3, 0)).rgb;
+
+  const float weight0 = 1.f - sorted[0];
+  const float weight1 = sorted[0] - sorted[1];
+  const float weight2 = sorted[1] - sorted[2];
+  const float weight3 = sorted[2];
+
+  float3 result = texel0 * weight0;
+  result = mad(texel1, weight1, result);
+  result = mad(texel2, weight2, result);
+  result = mad(texel3, weight3, result);
+  return result;
+}
+
+float3 SampleMHWLUT(Texture3D<float4> lut, float3 source) {
+  const float3 lut_input = renodx::color::acescct::Encode(
+      renodx::color::ap1::from::BT709(source));
+  float3 graded = renodx::color::bt709::from::AP1(
+      renodx::color::acescct::Decode(
+          SampleMHWLUTTetrahedral(lut, lut_input)));
+
+  if (CUSTOM_LUT_SCALING != 0.f) {
+    const float3 grading_zero_output = renodx::color::bt709::from::AP1(
+        renodx::color::acescct::Decode(
+            SampleMHWLUTTetrahedral(lut, renodx::color::acescct::Encode(0.f.xxx))));
+    graded = CompensateGradingZeroInputOffset(
+        graded,
+        source,
+        grading_zero_output,
+        CUSTOM_LUT_SCALING);
+  }
+
+  return graded;
+}
+
+// Sample multiple LUTs with blending and color matrix transform.
+// The local sampler preserves the existing ACEScct/tetrahedral path while
+// applying Wilds-specific zero-input compensation for LUT scaling.
 // tTextureMap0: Primary LUT
 // tTextureMap1: Secondary LUT (optional, blended with fTextureBlendRate)
 // tTextureMap2: Tertiary LUT (optional, blended with fTextureBlendRate2)
@@ -153,36 +232,11 @@ float3 SampleColorLUTs(
     float lut_blend_rate,
     float lut_blend_rate2,
     row_major float4x4 color_matrix) {
-  // Create RenoDX LUT config for log-encoded AP1 space
-  // type_input/output = LINEAR means ConvertInput/LinearOutput are no-ops
-  // We handle log encoding/decoding manually before/after Sample()
-  renodx::lut::Config lut_config = renodx::lut::config::Create();
-  lut_config.lut_sampler = lut_sampler;
-  lut_config.strength = 1.f;
-  lut_config.scaling = CUSTOM_LUT_SCALING;
-  lut_config.type_input = renodx::lut::config::type::ACES_CCT;   // We handle log manually
-  lut_config.type_output = renodx::lut::config::type::ACES_CCT;  // We handle log manually
-  lut_config.tetrahedral = true;                                 // Better interpolation quality
-
   float3 bt709_color = renodx::color::bt709::from::AP1(ap1_color);
-  // Encode input to log space for LUT lookup
-  // float3 log_input = EncodeLogAcesVec(ap1_color);
-
-  // Ritsu: We're encoding manually so lut scaling wouldn't work as expected
-  // // Sample primary LUT using RenoDX Sample() (includes strength/scaling)
-  // // Since type_input=LINEAR, log_input passes through unchanged to SampleColor
-  // // Since type_output=LINEAR, result comes back in log space, which we decode
-  // float3 lut0_log = renodx::lut::Sample(lut0, lut_config, log_input);
-  // float3 lut_result = DecodeLogAcesVec(lut0_log);
-
-  float3 lut_result = renodx::lut::Sample(lut0, lut_config, bt709_color);
+  float3 lut_result = SampleMHWLUT(lut0, bt709_color);
   // Optional: Blend with secondary LUT
   if (lut_blend_rate > 0.0f) {
-    // float3 lut1_log = renodx::lut::Sample(lut1, lut_config, log_input);
-    // float3 lut1_linear = DecodeLogAcesVec(lut1_log);
-    // lut_result = lerp(lut_result, lut1_linear, lut_blend_rate);
-
-    float3 lut1_bt709 = renodx::lut::Sample(lut1, lut_config, bt709_color);
+    float3 lut1_bt709 = SampleMHWLUT(lut1, bt709_color);
     // We're blending in bt709, vanilla blends in AP1 (both linear)
     // I don't notice any colors difference so I kept it bt709
     lut_result = lerp(lut_result, lut1_bt709, lut_blend_rate);
@@ -190,13 +244,7 @@ float3 SampleColorLUTs(
 
   // Optional: Blend with tertiary LUT
   if (lut_blend_rate2 > 0.0f) {
-    // Re-encode the blended result for second LUT sampling
-    // float3 blended_log = EncodeLogAcesVec(lut_result);
-    // float3 lut2_log = renodx::lut::Sample(lut2, lut_config, blended_log);
-    // float3 lut2_linear = DecodeLogAcesVec(lut2_log);
-    // lut_result = lerp(lut_result, lut2_linear, lut_blend_rate2);
-
-    float3 lut2_bt709 = renodx::lut::Sample(lut2, lut_config, lut_result);
+    float3 lut2_bt709 = SampleMHWLUT(lut2, lut_result);
     lut_result = lerp(lut_result, lut2_bt709, lut_blend_rate2);
   }
 
@@ -375,44 +423,10 @@ float3 VanillaSDRTonemapper(float3 color, CustomTonemapParam params, float peak 
 }
 
 float3 CustomTonemap(float3 untonemapped, CustomTonemapParam params, bool is_sdr) {
-  if (is_sdr && RENODX_TONE_MAP_TYPE == 0) {
-
-    float3 output_color = renodx::color::bt709::from::AP1(VanillaSDRTonemapper(untonemapped, params, -1, is_sdr));
-    //output_color = PostTonemapSliders(output_color);
-    return renodx::color::ap1::from::BT709(output_color);
-  } 
-  else if (RENODX_TONE_MAP_TYPE == 0.f) {
-    return untonemapped;
+  if (is_sdr && RENODX_TONE_MAP_TYPE == 0.f) {
+    return VanillaSDRTonemapper(untonemapped, params, -1, is_sdr);
   }
-  else if (RENODX_TONE_MAP_TYPE == 2.f) {
-
-    const float mid_gray = 0.18f;
-    float mid_gray_adjusted = VanillaSDRTonemapper(mid_gray, params, -1, is_sdr, true).x;
-    float mid_gray_scale = mid_gray_adjusted / mid_gray;
-
-    return untonemapped * mid_gray_scale;
-  }
-  float3 untonemapped_bt709 = renodx::color::bt709::from::AP1(untonemapped);
-
-  //float per_channel_peak = renodx::math::Select(is_sdr, 2.f, 12.f);
-  float per_channel_peak = 12.f;
-  float by_luminance_peak = 100.f;
-
-  float y_in = renodx::color::y::from::BT709(untonemapped_bt709);
-  float y_out = VanillaSDRTonemapper(y_in, params, by_luminance_peak, is_sdr).x;
-  float3 tonemapped_bt709_lum = renodx::color::correct::Luminance(untonemapped_bt709, y_in, y_out);
-
-  float3 tonemapped_bt2020_ch = VanillaSDRTonemapper(renodx::color::bt2020::from::BT709(untonemapped_bt709), params, per_channel_peak, is_sdr);
-  float3 tonemapped_bt709_ch = renodx::color::bt709::from::BT2020(tonemapped_bt2020_ch);
-
-  // tonemapped_bt709_ch = lerp(tonemapped_bt709_ch, tonemapped_bt709_lum, CUSTOM_SATURATION_CORRECTION);
-
-  float3 hdr_color_bt709 = renodx::color::correct::Chrominance(tonemapped_bt709_lum, tonemapped_bt709_ch, 1.f, 0.f, 1);
-  hdr_color_bt709 = renodx::color::correct::Hue(hdr_color_bt709, tonemapped_bt709_ch, 1.f, 1);
-
-  // hdr_color_bt709 = PostTonemapSliders(hdr_color_bt709);
-
-  return renodx::color::ap1::from::BT709(hdr_color_bt709);
+  return untonemapped;
 }
 
 #endif  // SRC_MHWILDS_POSTPROCESS_HLSL_

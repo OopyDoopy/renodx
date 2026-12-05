@@ -6,10 +6,14 @@
 #define ImTextureID ImU64
 
 #define DEBUG_LEVEL_0
-//#define DEBUG_LEVEL_1
-//#define DEBUG_LEVEL_2
+// #define DEBUG_LEVEL_1
+// #define DEBUG_LEVEL_2
 
 #define RENODX_MODS_SWAPCHAIN_VERSION 2
+
+#include <algorithm>
+#include <cstdint>
+#include <optional>
 
 #include <embed/shaders.h>
 
@@ -24,54 +28,46 @@
 #include "../../utils/swapchain.hpp"
 #include "./shared.h"
 
-
 namespace {
 
 ShaderInjectData shader_injection;
 bool any_postprocess_shader_drawn = false;
 bool any_output_shader_drawn = false;
-bool any_lutbuilder_shader_drawn = false;
 bool any_ui_shader_drawn = false;
-bool any_fog_shader_drawn = false;
-bool fog_shader_ever_drawn = false;
 
 bool draw_warning_no_postprocess_shader = false;
 bool draw_warning_no_output_shader = false;
-bool draw_warning_no_lutbuilder_shader = false;
 bool draw_warning_no_ui_shader = false;
-bool draw_warning_no_fog_shader = false;
 
 renodx::utils::settings::Setting* status_setting = nullptr;
 std::string status_message = "GOOD";
 int status_tint = 0x00FF00;
 int draw_counter = 0;  // Count draws to only run the check after a number of frames, preventing framegen issues.
 
-#define RareExposureShaderEntry(value)                          \
-  {                                                             \
-      value,                                                    \
-      {                                                         \
-          .crc32 = value,                                       \
-          .code = __##value,                                    \
-          .on_draw = [](auto cmd_list) {                        \
-            shader_injection.custom_exposure_shader_draw = 1.f; \
-            any_postprocess_shader_drawn = true;                \
-            return true;                                        \
-          },                                                    \
-      },                                                        \
+#define RareExposureShaderEntry(value)           \
+  {                                              \
+      value,                                     \
+      {                                          \
+          .crc32 = value,                        \
+          .code = __##value,                     \
+          .on_draw = [](auto cmd_list) {         \
+            any_postprocess_shader_drawn = true; \
+            return true;                         \
+          },                                     \
+      },                                         \
   }
 
-#define TypicalExposureShaderEntry(value)                       \
-  {                                                             \
-      value,                                                    \
-      {                                                         \
-          .crc32 = value,                                       \
-          .code = __##value,                                    \
-          .on_drawn = [](auto cmd_list) {                       \
-            shader_injection.custom_exposure_shader_draw = 0.f; \
-            any_postprocess_shader_drawn = true;                \
-            return true;                                        \
-          },                                                    \
-      },                                                        \
+#define TypicalExposureShaderEntry(value)        \
+  {                                              \
+      value,                                     \
+      {                                          \
+          .crc32 = value,                        \
+          .code = __##value,                     \
+          .on_drawn = [](auto cmd_list) {        \
+            any_postprocess_shader_drawn = true; \
+            return true;                         \
+          },                                     \
+      },                                         \
   }
 #define OutputShaderEntry(value)            \
   {                                         \
@@ -85,18 +81,6 @@ int draw_counter = 0;  // Count draws to only run the check after a number of fr
           },                                \
       },                                    \
   }
-#define LutbuilderShaderEntry(value)            \
-  {                                             \
-      value,                                    \
-      {                                         \
-          .crc32 = value,                       \
-          .code = __##value,                    \
-          .on_drawn = [](auto cmd_list) {       \
-            any_lutbuilder_shader_drawn = true; \
-            return true;                        \
-          },                                    \
-      },                                        \
-  }
 #define UIShaderEntry(value)              \
   {                                       \
       value,                              \
@@ -109,21 +93,7 @@ int draw_counter = 0;  // Count draws to only run the check after a number of fr
           },                              \
       },                                  \
   }
-#define FogShaderEntry(value)             \
-  {                                       \
-      value,                              \
-      {                                   \
-          .crc32 = value,                 \
-          .code = __##value,              \
-          .on_drawn = [](auto cmd_list) { \
-            any_fog_shader_drawn = true;  \
-            fog_shader_ever_drawn = true; \
-            return true;                  \
-          },                              \
-      },                                  \
-  }
-
-  float blurred_luminance = 1;
+float blurred_luminance = 1;
 
 renodx::mods::shader::CustomShaders custom_shaders = {
     // Outputs
@@ -133,8 +103,8 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     OutputShaderEntry(0x8F04163E),
 
     // lutbuilder
-    LutbuilderShaderEntry(0x7B84049A),
-    LutbuilderShaderEntry(0xC38C23F4),
+    // LutbuilderShaderEntry(0x7B84049A),
+    // LutbuilderShaderEntry(0xC38C23F4),
 
     // UI
     UIShaderEntry(0x8286B55C),
@@ -176,13 +146,6 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntry(0xC8169712),
     // CustomShaderEntry(0x243CA65C),
 
-    // Fog
-    FogShaderEntry(0xCCB318BD),
-    FogShaderEntry(0x7271B316),
-    FogShaderEntry(0xA109191F),
-    FogShaderEntry(0x1DDF8C9F),
-    FogShaderEntry(0x22CBC7C3),
-
     // Sharpening (Bypass)
     {
         0x243CA65C,
@@ -208,31 +171,16 @@ const std::string build_date = __DATE__;
 const std::string build_time = __TIME__;
 
 float current_settings_mode = 0;
+float developer_mode_enabled = 0.f;
 auto last_is_hdr = false;
+std::optional<float> detected_peak_nits;
 
-const std::unordered_map<std::string, float> VANILLA_PLUS_VALUES = {
-    {"ToneMapType", 1.f},
-    {"ColorGradeBlowout", 20.f},
-};
+bool IsPrismDeveloperMenuVisible() {
+  return developer_mode_enabled != 0.f
+         && current_settings_mode >= 3.f
+         && RENODX_TONE_MAP_TYPE == 1.f;
+}
 
-const std::unordered_map<std::string, float> REGRADE_VALUES = {
-    {"ToneMapType", 1.f},
-    {"ColorGradeExposure", 1.20f},
-    //{"ColorGradeHighlights", 50.f},
-    //{"ColorGradeShadows", 50.f},
-    {"ColorGradeContrast", 55.f},
-    {"ColorGradeSaturation", 58.f},
-    //{"ColorGradeHighlightSaturation", 50.f},
-    {"ColorGradeBlowout", 40.f},
-    //{"ColorGradeFlare", 50.f},
-    //{"SwapChainCustomColorSpace", 0.f},
-    {"ColorGradeLUTColorStrength", 60.f},
-    {"FxLUTExposureReverse", 1.f},
-    {"FxLocalExposureHighlights", 25.f},
-    {"FxLocalExposureShadows", 15.f},
-    //{"FxLocalExposureDetail", 0.f},
-    {"FxLocalExposureMidGrey", 0.f},
-};
 
 renodx::utils::settings::Setting* peak_white_nits_setting = nullptr;
 renodx::utils::settings::Setting* diffuse_white_nits_setting = nullptr;
@@ -244,35 +192,73 @@ renodx::utils::settings::Settings settings = {
         .default_value = 0.f,
         .can_reset = false,
         .label = "Settings Mode",
-        .labels = {"Simple", "Intermediate", "Advanced"},
+        .labels = {"Simple", "Intermediate", "Advanced", "Developer"},
         .is_global = true,
     },
+      new renodx::utils::settings::Setting{
+        .key = "MonsterHunterWildsDeveloperMode",
+        .binding = &developer_mode_enabled,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 0.f,
+        .can_reset = false,
+        .label = "Developer Mode",
+        .is_global = true,
+        .is_visible = []() { return false; },
+      },
     new renodx::utils::settings::Setting{
         .key = "ToneMapType",
-        .binding = &shader_injection.tone_map_type,
+      .binding = &shader_injection.tone_map_type,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
         .default_value = 1.f,
         .can_reset = true,
         .label = "Tone Mapper",
         .section = "Tone Mapping",
-        .tooltip = "Sets the tone mapper type",
-        .labels = {"Vanilla", "Vanilla+", "PsychoV"},
+        .tooltip = "Sets the tone mapper type. Vanilla keeps the game's original tone mapping. Prism replaces the game's tone mapper with our custom tone mapper.",
+        .labels = {"Vanilla", "Prism"},
         //.is_enabled = []() { return last_is_hdr; },
         .parse = [](float value) { return value; },
-        .is_visible = []() { return current_settings_mode >= 1.f; },
+        .is_visible = []() { return current_settings_mode >= 2.f; },
     },
-    peak_white_nits_setting =new renodx::utils::settings::Setting{
+    new renodx::utils::settings::Setting{
+        .key = "ToneMapCurve",
+      .binding = &shader_injection.tone_map_curve,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 0.f,
+        .can_reset = true,
+        .label = "Tone Curve",
+        .section = "Tone Mapping",
+        .tooltip = "Recommended uses a hand tuned preset for slider values.\nCustom uses all neutral values and requires heavy adjustment.",
+        .labels = {"Recommended", "Custom"},
+        .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f; },
+        .is_visible = []() { return current_settings_mode >= 2.f && RENODX_TONE_MAP_TYPE == 1.f; },
+    },
+    peak_white_nits_setting = new renodx::utils::settings::Setting{
         .key = "ToneMapPeakNits",
         .binding = &shader_injection.peak_white_nits,
-        .default_value = 1000.f,
+        .default_value = 47.f,
         .can_reset = true,
         .label = "Peak Brightness",
         .section = "Tone Mapping",
-        .tooltip = "Sets the value of peak white in nits",
-        .min = 80.f,
-        .max = 4000.f,
+        .tooltip = "Sets the peak white in nits. Auto uses the detected display peak, or 1000 nits if detection fails.",
+        .min = 47.f,
+        .max = 10000.f,
         .is_enabled = []() { return last_is_hdr; },
-        .is_visible = []() { return current_settings_mode >= 1 && last_is_hdr; },
+        .parse = [](float value) {
+          if (value == 47.f && detected_peak_nits.has_value()) {
+            peak_white_nits_setting->format =
+                "Auto (" + std::to_string(static_cast<int>(*detected_peak_nits + 0.5f)) + " nits)";
+          } else {
+            peak_white_nits_setting->format = (value == 47.f ? "Auto" : "%.0f");
+          }
+          return (value == 47.f ? detected_peak_nits.value_or(1000.f) : value);
+        },
+        .on_change = []() {
+          if (peak_white_nits_setting->value > 47.f && peak_white_nits_setting->value < 48.f) {
+            peak_white_nits_setting->value = (peak_white_nits_setting->value < 47.5f ? 47.f : 48.f);
+          }
+        },
+        .is_visible = []() { return current_settings_mode >= 0 && last_is_hdr; },
+        .is_logarithmic = true,
     },
     diffuse_white_nits_setting = new renodx::utils::settings::Setting{
         .key = "ToneMapGameNits",
@@ -297,6 +283,20 @@ renodx::utils::settings::Settings settings = {
         .max = 500.f,
         .is_visible = []() { return last_is_hdr; },
     },
+    new renodx::utils::settings::Setting{
+        .key = "SDRLUTEncoding",
+      .binding = &shader_injection.sdr_encoding,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Display Gamma",
+        .section = "Tone Mapping",
+        .tooltip = "Selects the transfer function used by the custom SDR output. If unsure, 2.2 is probably correct.",
+        .labels = {"sRGB", "2.2", "2.4"},
+        .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f; },
+        .parse = [](float value) { return value; },
+        .is_visible = []() { return !last_is_hdr && RENODX_TONE_MAP_TYPE == 1.f; },
+    },
     //     new renodx::utils::settings::Setting{
     //     .key = "SDREOTFEmulation",
     //     .binding = &shader_injection.custom_gamma_correction,
@@ -311,7 +311,7 @@ renodx::utils::settings::Settings settings = {
     // },
     new renodx::utils::settings::Setting{
         .key = "CustomToneMapParameters",
-        .binding = &shader_injection.custom_tone_map_parameters,
+      .binding = &shader_injection.tone_map_parameters,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
         .default_value = 1.f,
         .can_reset = true,
@@ -319,63 +319,10 @@ renodx::utils::settings::Settings settings = {
         .section = "Tone Mapping",
         .tooltip = "Adjusts the game's tonemapping parameters to be faithful to SDR or to custom values we prefer.",
         .labels = {"Vanilla", "Custom"},
-        .is_enabled = []() { return shader_injection.tone_map_type != 2.f; },
-        .is_visible = []() { return current_settings_mode >= 1; },
+        .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 0.f; },
+        .is_visible = []() { return current_settings_mode >= 1.f && RENODX_TONE_MAP_TYPE == 0.f; },
     },
     new renodx::utils::settings::Setting{
-        .value_type = renodx::utils::settings::SettingValueType::BUTTON,
-        .label = "Recommended",
-        .section = "Presets",
-        .group = "button-line-1",
-        .on_change = []() {
-          for (auto* setting : settings) {
-            if (setting->key.empty()) continue;
-            if (setting->section == "Effects") continue;
-            if (!setting->can_reset) continue;
-            if (setting->is_global) continue;
-            renodx::utils::settings::UpdateSetting(setting->key, setting->default_value);
-          }
-        },
-    },
-    new renodx::utils::settings::Setting{
-        .value_type = renodx::utils::settings::SettingValueType::BUTTON,
-        .label = "Vanilla+",
-        .section = "Presets",
-        .group = "button-line-1",
-        .on_change = []() {
-          for (auto* setting : settings) {
-            if (setting->key.empty()) continue;
-            if (setting->section == "Effects") continue;
-            if (!setting->can_reset) continue;
-            if (setting->is_global) continue;
-            if (VANILLA_PLUS_VALUES.contains(setting->key)) {
-              renodx::utils::settings::UpdateSetting(setting->key, VANILLA_PLUS_VALUES.at(setting->key));
-            } else {
-              renodx::utils::settings::UpdateSetting(setting->key, setting->default_value);
-            }
-          }
-        },
-    },
-    new renodx::utils::settings::Setting{
-        .value_type = renodx::utils::settings::SettingValueType::BUTTON,
-        .label = "Regrade",
-        .section = "Presets",
-        .group = "button-line-1",
-        .on_change = []() {
-          for (auto* setting : settings) {
-            if (setting->key.empty()) continue;
-            if (setting->section == "Effects") continue;
-            if (!setting->can_reset) continue;
-            if (setting->is_global) continue;
-            if (REGRADE_VALUES.contains(setting->key)) {
-              renodx::utils::settings::UpdateSetting(setting->key, REGRADE_VALUES.at(setting->key));
-            } else {
-              renodx::utils::settings::UpdateSetting(setting->key, setting->default_value);
-            }
-          }
-        },
-    },
-      new renodx::utils::settings::Setting{
         .key = "FxBlurredLuminance",
         .binding = &blurred_luminance,
         .value_type = renodx::utils::settings::SettingValueType::INTEGER,
@@ -389,9 +336,9 @@ renodx::utils::settings::Settings settings = {
     },
     new renodx::utils::settings::Setting{
         .key = "FxLocalExposureHighlights",
-        .binding = &shader_injection.custom_local_exposure_highlights,
+      .binding = &shader_injection.custom_local_exposure_highlights,
         //.value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 100.f,
+        .default_value = 0.f,
         .can_reset = true,
         .label = "Local Exposure Highlights",
         .section = "Scene Grading",
@@ -402,9 +349,9 @@ renodx::utils::settings::Settings settings = {
     },
     new renodx::utils::settings::Setting{
         .key = "FxLocalExposureShadows",
-        .binding = &shader_injection.custom_local_exposure_shadows,
+      .binding = &shader_injection.custom_local_exposure_shadows,
         //.value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 100.f,
+        .default_value = 0.f,
         .can_reset = true,
         .label = "Local Exposure Shadows",
         .section = "Scene Grading",
@@ -415,7 +362,7 @@ renodx::utils::settings::Settings settings = {
     },
     new renodx::utils::settings::Setting{
         .key = "FxLocalExposureDetail",
-        .binding = &shader_injection.custom_local_exposure_detail,
+      .binding = &shader_injection.custom_local_exposure_detail,
         //.value_type = renodx::utils::settings::SettingValueType::INTEGER,
         .default_value = 0.f,
         .can_reset = true,
@@ -428,9 +375,9 @@ renodx::utils::settings::Settings settings = {
     },
     new renodx::utils::settings::Setting{
         .key = "FxLocalExposureMidGrey",
-        .binding = &shader_injection.custom_local_exposure_mid_grey,
+      .binding = &shader_injection.custom_local_exposure_mid_grey,
         //.value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 100.f,
+        .default_value = 0.f,
         .can_reset = true,
         .label = "Local Exposure Mid Grey",
         .section = "Scene Grading",
@@ -441,38 +388,25 @@ renodx::utils::settings::Settings settings = {
     },
     new renodx::utils::settings::Setting{
         .key = "ColorGradeLUTColorStrength",
-        .binding = &shader_injection.custom_lut_color_strength,
-        .default_value = 100.f,
-        .label = "Color LUT Strength",
+      .binding = &shader_injection.custom_lut_strength,
+        .default_value = 66.f,
+        .label = "LUT Strength",
         .section = "Scene Grading",
-        .tooltip = "Strength of the chroma from the grading LUTs",
+        .tooltip = "Strength of the color grading.",
         .max = 100.f,
         .parse = [](float value) { return value * 0.01f; },
-        .is_visible = []() { return current_settings_mode >= 2.f; },
-    },
-    new renodx::utils::settings::Setting{
-        .key = "FxLUTExposureReverse",
-        .binding = &shader_injection.custom_lut_exposure_reverse,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .can_reset = true,
-        .label = "LUT Exposure Reverse",
-        .section = "Scene Grading",
-        .tooltip = "Uses the pre-graded exposure/luminance as a baseline, with custom adjustments applied to look pleasing.",
-        .labels = {"Vanilla", "Pre Grade"},
-        .is_visible = []() { return current_settings_mode >= 2; },
+        .is_visible = []() { return current_settings_mode >= 1.f; },
     },
     new renodx::utils::settings::Setting{
         .key = "FxLUTScaling",
-        .binding = &shader_injection.custom_lut_scaling,
-        .default_value = 70.f,
+      .binding = &shader_injection.custom_lut_scaling,
+        .default_value = 100.f,
         .label = "LUT Scaling",
         .section = "Scene Grading",
         .tooltip = "Adjusts LUTs to use the full range of luminance.\n0 = Vanilla",
         .max = 100.f,
-        .is_enabled = []() { return shader_injection.custom_lut_exposure_reverse == 0.f; },
         .parse = [](float value) { return value * 0.01f; },
-        .is_visible = []() { return settings[0]->GetValue() >= 2.f; },
+        .is_visible = []() { return current_settings_mode >= 1.f; },
     },
     // new renodx::utils::settings::Setting{
     //     .key = "CustomSaturationCorrection",
@@ -487,117 +421,190 @@ renodx::utils::settings::Settings settings = {
     // },
     new renodx::utils::settings::Setting{
         .key = "ColorGradeExposure",
-        .binding = &shader_injection.tone_map_exposure,
+      .binding = &shader_injection.tone_map_exposure,
         .default_value = 1.f,
         .label = "Exposure",
         .section = "Color Grading",
         .max = 2.f,
         .format = "%.2f",
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+        .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f; },
         .is_visible = []() { return current_settings_mode >= 1.f; },
     },
     new renodx::utils::settings::Setting{
         .key = "ColorGradeHighlights",
-        .binding = &shader_injection.tone_map_highlights,
+      .binding = &shader_injection.tone_map_highlights,
         .default_value = 50.f,
-        .label = "Highlights",
+        .label = "Highlight Intensity",
         .section = "Color Grading",
         .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+        .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f; },
         .parse = [](float value) { return value * 0.02f; },
         .is_visible = []() { return current_settings_mode >= 1; },
     },
     new renodx::utils::settings::Setting{
-        .key = "ColorGradeShadows",
-        .binding = &shader_injection.tone_map_shadows,
+        .key = "ColorGradeHighlightContrast",
+      .binding = &shader_injection.tone_map_highlight_contrast,
         .default_value = 50.f,
-        .label = "Shadows",
+        .label = "Highlight Definition",
         .section = "Color Grading",
+        .tooltip = "Controls contrast above the tonal anchor.",
         .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+        .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f; },
         .parse = [](float value) { return value * 0.02f; },
         .is_visible = []() { return current_settings_mode >= 1.f; },
     },
     new renodx::utils::settings::Setting{
         .key = "ColorGradeContrast",
-        .binding = &shader_injection.tone_map_contrast,
+      .binding = &shader_injection.tone_map_contrast,
         .default_value = 50.f,
         .label = "Contrast",
         .section = "Color Grading",
         .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+        .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f; },
         .parse = [](float value) { return value * 0.02f; },
     },
     new renodx::utils::settings::Setting{
+        .key = "ColorGradeShadowContrast",
+      .binding = &shader_injection.tone_map_shadow_contrast,
+        .default_value = 50.f,
+        .label = "Shadow Softness",
+        .section = "Color Grading",
+        .tooltip = "Controls contrast below the tonal anchor.",
+        .max = 100.f,
+        .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f; },
+        .parse = [](float value) { return value * 0.02f; },
+        .is_visible = []() { return current_settings_mode >= 1.f; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "ColorGradeShadows",
+      .binding = &shader_injection.tone_map_shadows,
+        .default_value = 50.f,
+        .label = "Shadow Brightness",
+        .section = "Color Grading",
+        .max = 100.f,
+        .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f; },
+        .parse = [](float value) { return value * 0.02f; },
+        .is_visible = []() { return current_settings_mode >= 1.f; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "ColorGradeFlare",
+      .binding = &shader_injection.tone_map_flare,
+        .default_value = 0.f,
+        .label = "Deep Shadow",
+        .section = "Color Grading",
+        .tooltip = "Controls deep shadow attenuation.",
+        .max = 100.f,
+        .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f; },
+        .parse = [](float value) { return value * 0.001f; },
+        .is_visible = []() { return current_settings_mode >= 1; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "ColorGradeMidGrayIn",
+      .binding = &shader_injection.tone_map_mid_gray_in,
+        .default_value = 0.18f,
+        .can_reset = true,
+        .label = "Mid Gray In",
+        .section = "Color Grading",
+        .tooltip = "Controls the input pivot used by Prism grading.",
+        .min = 0.01f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f && RENODX_TONE_MAP_CURVE != 0.f; },
+        .parse = [](float value) { return value; },
+        .is_visible = []() { return current_settings_mode >= 2.f && RENODX_TONE_MAP_TYPE == 1.f; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "ColorGradeMidGrayOut",
+      .binding = &shader_injection.tone_map_mid_gray_out,
+        .default_value = 0.18f,
+        .can_reset = true,
+        .label = "Mid Gray Out",
+        .section = "Color Grading",
+        .tooltip = "Controls the output pivot used by Prism grading.",
+        .min = 0.01f,
+        .max = 1.f,
+        .format = "%.2f",
+        .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f && RENODX_TONE_MAP_CURVE != 0.f; },
+        .parse = [](float value) { return value; },
+        .is_visible = []() { return current_settings_mode >= 2.f && RENODX_TONE_MAP_TYPE == 1.f; },
+    },
+    new renodx::utils::settings::Setting{
         .key = "ColorGradeSaturation",
-        .binding = &shader_injection.tone_map_saturation,
+      .binding = &shader_injection.tone_map_saturation,
         .default_value = 50.f,
         .label = "Saturation",
         .section = "Color Grading",
         .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+        .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f; },
         .parse = [](float value) { return value * 0.02f; },
     },
     new renodx::utils::settings::Setting{
         .key = "ColorGradeHighlightSaturation",
-        .binding = &shader_injection.tone_map_highlight_saturation,
+      .binding = &shader_injection.tone_map_highlight_saturation,
         .default_value = 50.f,
         .label = "Highlight Saturation",
         .section = "Color Grading",
         .tooltip = "Adds or removes highlight color.",
         .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type == 1.f; },
+        .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f; },
         .parse = [](float value) { return value * 0.02f; },
         .is_visible = []() { return current_settings_mode >= 1; },
     },
     new renodx::utils::settings::Setting{
         .key = "ColorGradeBlowout",
-        .binding = &shader_injection.tone_map_blowout,
+      .binding = &shader_injection.tone_map_blowout,
         .default_value = 0.f,
         .label = "Blowout",
         .section = "Color Grading",
         .tooltip = "Adds highlight desaturation due to overexposure.",
         .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type != 0.f; },
+        .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f; },
         .parse = [](float value) { return fmax(0.0001f, value * 0.01f); },
         .is_visible = []() { return current_settings_mode >= 1; },
     },
-    new renodx::utils::settings::Setting{
-        .key = "ColorGradeFlare",
-        .binding = &shader_injection.tone_map_flare,
-        .default_value = 0.f,
-        .label = "Flare",
+      new renodx::utils::settings::Setting{
+        .key = "ColorGradeWhitePointKelvin",
+        .binding = &shader_injection.color_temp_kelvin,
+        .default_value = 65.f,
+        .can_reset = true,
+        .label = "White Point",
         .section = "Color Grading",
-        .tooltip = "Flare/Glare Compensation",
-        .max = 100.f,
-        .is_enabled = []() { return shader_injection.tone_map_type == 1.f; },
-        .parse = [](float value) { return value * 0.0001f; },
-        .is_visible = []() { return current_settings_mode >= 1; },
+        .tooltip = "Adjusts white point.\n"
+               "6500 K = neutral. Higher values are cooler, lower values are warmer.",
+        .min = 40.f,
+        .max = 93.f,
+        .format = "%.0f00K",
+        .is_enabled = []() { return RENODX_TONE_MAP_TYPE != 0.f; },
+        .is_visible = []() { return current_settings_mode >= 1.f; },
+      },
+    new renodx::utils::settings::Setting{
+        .key = "PrismMatrixSource",
+        .binding = &shader_injection.prism_matrix_source,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Primary Matrix",
+        .section = "Prism Primaries",
+        .tooltip = "Selects the Prism formation primaries.",
+        .labels = {"Prism Default", "MH Wilds", "Test 1"},
+        .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f; },
+        .is_visible = []() { return IsPrismDeveloperMenuVisible(); },
     },
     new renodx::utils::settings::Setting{
-        .key = "SwapChainCustomColorSpace",
-        .binding = &shader_injection.swap_chain_custom_color_space,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "Custom Color Space",
-        .section = "Color Grading",
-        .tooltip = "Selects output color space"
-                   "\nUS Modern for BT.709 D65."
-                   "\nJPN Modern for BT.709 D93."
-                   "\nUS CRT for BT.601 (NTSC-U)."
-                   "\nJPN CRT for BT.601 ARIB-TR-B9 D93 (NTSC-J)."
-                   "\nDefault: US CRT",
-        .labels = {
-            "US Modern",
-            "JPN Modern",
-            "US CRT",
-            "JPN CRT",
-        },
-        .is_visible = []() { return settings[0]->GetValue() >= 1; },
+      .key = "FxFXAA",
+      .binding = &shader_injection.custom_fxaa,
+      .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+      .default_value = 0.f,
+      .can_reset = true,
+      .label = "FXAA",
+      .section = "Effects",
+      .tooltip = "Enables the game's FXAA pass. This is normally forced on by the game, but should be disabled when using DLSS/FSR/XeSS.",
+      .labels = {"Off", "On"},
+      .is_visible = []() { return current_settings_mode >= 2.f; },
     },
     new renodx::utils::settings::Setting{
         .key = "FxFilmGrain",
-        .binding = &shader_injection.custom_film_grain,
+      .binding = &shader_injection.custom_film_grain,
         .default_value = 50.f,
         .label = "FilmGrain",
         .section = "Effects",
@@ -607,14 +614,14 @@ renodx::utils::settings::Settings settings = {
     },
     new renodx::utils::settings::Setting{
         .key = "FxVignette",
-        .binding = &shader_injection.custom_vignette,
+      .binding = &shader_injection.custom_vignette,
         .default_value = 50.f,
         .label = "Vignette",
         .section = "Effects",
         .tooltip = "Controls Vignette. Vanilla = 50",
         .max = 100.f,
         .parse = [](float value) { return value * 0.02f; },
-        .is_visible = []() { return settings[0]->GetValue() >= 1.f; },
+        .is_visible = []() { return current_settings_mode >= 0.f; },
     },
     //     new renodx::utils::settings::Setting{
     //     .key = "FxLensDistortion",
@@ -628,44 +635,28 @@ renodx::utils::settings::Settings settings = {
     //         "Off",
     //         "On",
     //     },
-    //     .is_visible = []() { return settings[0]->GetValue() >= 1; },
+    //     .is_visible = []() { return current_settings_mode >= 1; },
     // },
     new renodx::utils::settings::Setting{
         .key = "FxSharpness",
-        .binding = &shader_injection.custom_sharpness,
+      .binding = &shader_injection.custom_sharpness,
         .default_value = 0.f,
         .label = "RCAS Sharpness",
         .section = "Effects",
         .tooltip = "Controls Lilium's RCAS Sharpness",
         .max = 100.f,
         .parse = [](float value) { return value == 0 ? 0.f : exp2(-(1.f - (value * 0.01f))); },
-        .is_visible = []() { return settings[0]->GetValue() >= 1.f; },
+        .is_visible = []() { return current_settings_mode >= 0.f; },
     },
     new renodx::utils::settings::Setting{
-        .key = "FxFogAmount",
-        .binding = &shader_injection.custom_fog_amount,
-        .default_value = 50.f,
-        .label = "Fog Amount",
-        .section = "Effects",
-        .tooltip = "Linear scale of the final fog color. Vanilla = 50",
-        .max = 100.f,
-        .parse = [](float value) { return value * 0.02f; },
-        .is_visible = []() { return settings[0]->GetValue() >= 1.f; },
-    },
-    new renodx::utils::settings::Setting{
-        .key = "FxDebanding",
-        .binding = &shader_injection.swap_chain_output_dither_bits,
-        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-        .default_value = 0.f,
-        .label = "Debanding",
-        .section = "Effects",
-        .labels = {"None", "8+2 Dither", "10+2 Dither"},
-        .parse = [](float value) {
-          if (value == 0.f) return 0.f;
-          if (value == 1.f) return 8.f;
-          if (value == 2.f) return 10.f;
-          return 0.f; },
-        .is_visible = []() { return settings[0]->GetValue() >= 2.f; },
+        .value_type = renodx::utils::settings::SettingValueType::BUTTON,
+        .label = "Reset All",
+        .section = "Options",
+        .group = "button-line-0",
+        .on_change = []() {
+          renodx::utils::settings::ResetSettings();
+           },
+        .is_visible = []() { return current_settings_mode >= 1.f; },
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::TEXT,
@@ -700,12 +691,6 @@ renodx::utils::settings::Settings settings = {
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::TEXT,
-        .label = "Missing Lutbuilder shaders. This is likely caused by a game update.",
-        .section = "Mod Compatibility Check",
-        .is_visible = []() { return draw_warning_no_lutbuilder_shader; },
-    },
-    new renodx::utils::settings::Setting{
-        .value_type = renodx::utils::settings::SettingValueType::TEXT,
         .label = "Missing Output shaders. This is likely caused by a game update.",
         .section = "Mod Compatibility Check",
         .is_visible = []() { return draw_warning_no_output_shader; },
@@ -715,12 +700,6 @@ renodx::utils::settings::Settings settings = {
         .label = "Missing UI shaders. This is likely caused by a game update.",
         .section = "Mod Compatibility Check",
         .is_visible = []() { return draw_warning_no_ui_shader; },
-    },
-    new renodx::utils::settings::Setting{
-        .value_type = renodx::utils::settings::SettingValueType::TEXT,
-        .label = "Missing Fog shaders. If RT is off, this is expected (for now). This could be caused by a mod conflict or game update, but it could also be absent from this scene.\nIf status says GOOD, then the fog shader has been detected previously.",
-        .section = "Mod Compatibility Check",
-        .is_visible = []() { return draw_warning_no_fog_shader; },
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::TEXT,
@@ -735,12 +714,12 @@ renodx::utils::settings::Settings settings = {
     },
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::BUTTON,
-        .label = "HDR Den Discord",
+        .label = "RenoDX Discord",
         .section = "Links",
         .group = "button-line-1",
         .tint = 0x5865F2,
         .on_change = []() {
-          renodx::utils::platform::LaunchURL(("https://discord.gg/XUhv") + std::string("tR54yc"));
+          renodx::utils::platform::LaunchURL("https://discord.gg/renodx");
         },
     },
     new renodx::utils::settings::Setting{
@@ -783,16 +762,6 @@ renodx::utils::settings::Settings settings = {
         },
     },
     new renodx::utils::settings::Setting{
-        .value_type = renodx::utils::settings::SettingValueType::BUTTON,
-        .label = "HDR Den's Ko-Fi",
-        .section = "Links",
-        .group = "button-line-1",
-        .tint = 0xFF5F5F,
-        .on_change = []() {
-          renodx::utils::platform::LaunchURL("https://ko-fi.com/hdrden");
-        },
-    },
-    new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::TEXT,
         .label = "Game mod by Ritsu and Jon, RenoDX Framework by ShortFuse.",
         .section = "About",
@@ -816,23 +785,31 @@ renodx::utils::settings::Settings settings = {
 
 void OnPresetOff() {
   renodx::utils::settings::UpdateSetting("ToneMapType", 0.f);
-  renodx::utils::settings::UpdateSetting("ToneMapPeakNits", 1000.f);
+  renodx::utils::settings::UpdateSetting("ToneMapCurve", 0.f);
+  renodx::utils::settings::UpdateSetting("FxBlurredLuminance", 1.f);
+  renodx::utils::settings::UpdateSetting("ToneMapPeakNits", 47.f);
   renodx::utils::settings::UpdateSetting("ToneMapGameNits", 203.f);
   renodx::utils::settings::UpdateSetting("ToneMapUINits", 203.f);
+  renodx::utils::settings::UpdateSetting("SDRLUTEncoding", 1.f);
   renodx::utils::settings::UpdateSetting("CustomToneMapParameters", 0.f);
   renodx::utils::settings::UpdateSetting("ColorGradeExposure", 1.f);
   renodx::utils::settings::UpdateSetting("ColorGradeHighlights", 50.f);
   renodx::utils::settings::UpdateSetting("ColorGradeShadows", 50.f);
   renodx::utils::settings::UpdateSetting("ColorGradeContrast", 50.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeHighlightContrast", 50.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeShadowContrast", 50.f);
   renodx::utils::settings::UpdateSetting("ColorGradeSaturation", 50.f);
   renodx::utils::settings::UpdateSetting("ColorGradeHighlightSaturation", 50.f);
   renodx::utils::settings::UpdateSetting("ColorGradeBlowout", 0.f);
   renodx::utils::settings::UpdateSetting("ColorGradeFlare", 0.f);
-  renodx::utils::settings::UpdateSetting("SwapChainCustomColorSpace", 0.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeMidGrayIn", 0.18f);
+  renodx::utils::settings::UpdateSetting("ColorGradeMidGrayOut", 0.18f);
+  renodx::utils::settings::UpdateSetting("ColorGradeWhitePointKelvin", 65.f);
+  renodx::utils::settings::UpdateSetting("FxFXAA", 1.f);
+  renodx::utils::settings::UpdateSetting("PrismMatrixSource", 0.f);
   renodx::utils::settings::UpdateSetting("ColorGradeLUTColorStrength", 100.f);
   renodx::utils::settings::UpdateSetting("FxLUTScaling", 0.f);
   renodx::utils::settings::UpdateSetting("FxFilmGrain", 0.f);
-  renodx::utils::settings::UpdateSetting("FxLUTExposureReverse", 0.f);
   renodx::utils::settings::UpdateSetting("FxVignette", 50.f);
   renodx::utils::settings::UpdateSetting("FxLensDistortion", 1.f);
   renodx::utils::settings::UpdateSetting("FxSharpness", 0.f);
@@ -840,7 +817,7 @@ void OnPresetOff() {
   renodx::utils::settings::UpdateSetting("FxLocalExposureShadows", 100.f);
   renodx::utils::settings::UpdateSetting("FxLocalExposureDetail", 100.f);
   renodx::utils::settings::UpdateSetting("FxLocalExposureMidGrey", 100.f);
-  renodx::utils::settings::UpdateSetting("FxFogAmount", 50.f);
+
 }
 
 void OnPresent(
@@ -853,13 +830,11 @@ void OnPresent(
   draw_counter++;
   if (draw_counter > 100) {
     draw_warning_no_postprocess_shader = !any_postprocess_shader_drawn;
-    draw_warning_no_lutbuilder_shader = !any_lutbuilder_shader_drawn;
     draw_warning_no_output_shader = !any_output_shader_drawn;
     draw_warning_no_ui_shader = !any_ui_shader_drawn && last_is_hdr;
-    draw_warning_no_fog_shader = !any_fog_shader_drawn;
 
-    bool warning_test = draw_warning_no_ui_shader || (draw_warning_no_fog_shader && !fog_shader_ever_drawn);
-    bool error_test = draw_warning_no_postprocess_shader || draw_warning_no_output_shader || draw_warning_no_lutbuilder_shader;
+    bool warning_test = draw_warning_no_ui_shader;
+    bool error_test = draw_warning_no_postprocess_shader || draw_warning_no_output_shader;
 
     if (warning_test) {
       status_message = "WARNING";
@@ -879,27 +854,16 @@ void OnPresent(
     status_setting->Write();
 
     any_postprocess_shader_drawn = false;
-    // any_lutbuilder_shader_drawn = false; // Since lutbuilders only run every once in a while, only check that it shows up once ever.
     any_output_shader_drawn = false;
     any_ui_shader_drawn = false;
-    any_fog_shader_drawn = false;
     draw_counter = 0;
   }
 }
 
-bool fired_on_init_swapchain = false;
 void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
   last_is_hdr = renodx::utils::swapchain::IsHDRColorSpace(swapchain);
-  if (fired_on_init_swapchain) return;
-  fired_on_init_swapchain = true;
-
-  auto peak = renodx::utils::swapchain::GetPeakNits(swapchain);
-  if (peak.has_value()) {
-    peak_white_nits_setting->default_value = roundf(peak.value());
-  } else {
-    peak_white_nits_setting->default_value = 1000.f;
-  }
-  //diffuse_white_nits_setting->default_value = fmin(renodx::utils::swapchain::ComputeReferenceWhite(peak_white_nits_setting->default_value), 203.f);
+  detected_peak_nits = renodx::utils::swapchain::GetPeakNits(swapchain);
+  shader_injection.peak_white_nits = peak_white_nits_setting->parse(peak_white_nits_setting->GetValue());
 }
 }  // namespace
 
@@ -915,9 +879,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       // while (IsDebuggerPresent() == 0) Sleep(100);
 
       if (!initialized) {
-        //renodx::mods::swapchain::SetUseHDR10(true);
+        // renodx::mods::swapchain::SetUseHDR10(true);
         renodx::utils::random::binds.push_back(&shader_injection.custom_random);
-        renodx::utils::random::binds.push_back(&shader_injection.swap_chain_output_dither_seed);
 
         initialized = true;
       }
@@ -956,13 +919,14 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
       renodx::mods::shader::expected_constant_buffer_space = 50;
       renodx::mods::shader::expected_constant_buffer_index = 13;
+      renodx::mods::shader::use_root_signature_cbv = true;
       renodx::mods::shader::allow_multiple_push_constants = true;
       renodx::mods::shader::force_pipeline_cloning = true;
 
       renodx::mods::swapchain::use_resize_buffer = true;
       renodx::mods::swapchain::use_resize_buffer_on_demand = true;
 
-       renodx::mods::swapchain::resource_upgrade_infos.push_back({
+      renodx::mods::swapchain::resource_upgrade_infos.push_back({
           .old_format = reshade::api::format::r11g11b10_float,
           .new_format = reshade::api::format::r16g16b16a16_float,
           .aspect_ratio = -1.f,
@@ -982,9 +946,18 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
   }
 
   renodx::utils::random::Use(fdw_reason);
-  //renodx::utils::swapchain::Use(fdw_reason);
-  // renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
+  // renodx::utils::swapchain::Use(fdw_reason);
+  //  renodx::mods::swapchain::Use(fdw_reason, &shader_injection);
   renodx::utils::settings::Use(fdw_reason, &settings, &OnPresetOff);
+  if (fdw_reason == DLL_PROCESS_ATTACH && developer_mode_enabled == 0.f) {
+    if (auto* settings_mode = renodx::utils::settings::FindSetting("SettingsMode");
+        settings_mode != nullptr) {
+      settings_mode->labels.resize(3);
+      if (current_settings_mode >= 3.f) {
+        renodx::utils::settings::UpdateSetting("SettingsMode", 2.f);
+      }
+    }
+  }
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
 
   return TRUE;

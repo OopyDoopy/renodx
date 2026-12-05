@@ -65,81 +65,78 @@ float3 PrepareLutInput(float3 color) {
 //   return color;
 // }
 
-float4 OutputTonemap(noperspective float4 SV_Position: SV_Position,
-                     linear float2 TEXCOORD: TEXCOORD, bool is_sdr = false) {
-  float4 _11 = SrcTexture.SampleLevel(PointBorder, float2(TEXCOORD.x, TEXCOORD.y), 0.0f);
-  // float _17 = whitePaperNits * 0.009999999776482582f;  // overall brightness (defaullt 100.f);
-  float3 input_color_bt709 = renodx::color::bt709::from::AP1(_11.rgb);
+float3 SampleOutputColor(float2 texcoord) {
+  float4 source = SrcTexture.SampleLevel(PointBorder, texcoord, 0.0f);
+  float3 input_color_bt709 = renodx::color::bt709::from::AP1(source.rgb);
+  return ApplyRCAS(input_color_bt709, texcoord, SrcTexture, PointBorder);
+}
 
-  renodx::draw::Config swapchainConfig = renodx::draw::BuildConfig();
-  swapchainConfig.swap_chain_clamp_nits = 10000.f;
-  swapchainConfig.swap_chain_output_preset = 1.f;
+float3 SampleVanillaOutputLUTACEScc(float2 texcoord, float input_scale) {
+  const float3 source_color = SrcTexture.SampleLevel(PointBorder, texcoord, 0.0f).rgb;
+  const float3 acescc_input = renodx::color::acescc::Encode(
+  source_color * input_scale);
+  const float3 centered_coordinates = mad(acescc_input, 0.984375f, 0.0078125f);
+  return SrcLUT.SampleLevel(TrilinearClamp, centered_coordinates, 0.0f).rgb;
+}
 
-  float3 output_color_bt709 = ApplyRCAS(input_color_bt709, TEXCOORD, SrcTexture, PointBorder);
+float3 ApplyOutputToneMap(float3 color, float peak_nits, int gamut_compression_mode) {
+  return ProcessDisplayMap(
+      color,
+      peak_nits,
+      gamut_compression_mode,
+      0.18f,
+      0.18f);
+}
 
-  renodx::lut::Config lut_config = renodx::lut::config::Create();
-  lut_config.lut_sampler = TrilinearClamp;
-  lut_config.size = 64u;
-  lut_config.tetrahedral = true;
-  lut_config.type_input = renodx::lut::config::type::PQ; 
-  lut_config.type_output = renodx::lut::config::type::PQ;
-  lut_config.scaling = 0.f;
+float3 ApplyOutputFilmGrain(float3 color, float2 texcoord) {
+  if (CUSTOM_FILM_GRAIN_STRENGTH == 0) return color;
 
-  float peak_nits = 1.f;
-  float lut_peak = 20.f; // Clip point for HDR LUT
-  if (is_sdr) {
-    swapchainConfig.swap_chain_output_preset = 0.f;
+  return renodx::effects::ApplyFilmGrain(
+      color,
+      texcoord,
+      CUSTOM_RANDOM,
+      CUSTOM_FILM_GRAIN_STRENGTH * 0.03f);
+}
 
-    lut_config.type_output = renodx::lut::config::type::SRGB;
+float3 EncodeOutputSDR(float3 color) {
+  return RENODX_TONE_MAP_TYPE == 0.f
+      ? renodx::color::srgb::EncodeSafe(color)
+      : EncodeSDR(color);
+}
 
-    if (CUSTOM_TONE_MAP_PARAMETERS == 1 || RENODX_TONE_MAP_TYPE == 2.f) {
-      peak_nits = renodx::color::correct::GammaSafe(peak_nits, false);
-    }
+float3 EncodeOutputHDR(float3 color) {
+  color *= RENODX_DIFFUSE_WHITE_NITS;
+  float3 color_bt2020 = renodx::color::bt2020::from::BT709(color);
+  color_bt2020 = min(color_bt2020, 10000.f.xxx);
+  return renodx::color::pq::EncodeSafe(color_bt2020, 1.f);
+}
 
-  } 
-  else {
-
-    peak_nits = swapchainConfig.peak_white_nits / swapchainConfig.diffuse_white_nits;
-
-    if (CUSTOM_TONE_MAP_PARAMETERS == 0 && RENODX_TONE_MAP_TYPE != 2.f) {
-      peak_nits = renodx::color::correct::GammaSafe(peak_nits, true);
-    }
+float4 OutputTonemapSDR(noperspective float4 SV_Position: SV_Position,
+                        linear float2 TEXCOORD: TEXCOORD) {
+  if (RENODX_TONE_MAP_TYPE == 0.f) {
+    float3 color = SampleVanillaOutputLUTACEScc(TEXCOORD, 1.f);
+    return float4(color, 1.f);
   }
+  float3 color = SampleOutputColor(TEXCOORD);
+  color = ApplyOutputToneMap(color, 1.f, renodx::tonemap::prism::GAMUT_CLIP_BT709);
+  color = ColorTempAdjustment(color);
+  color = ApplyOutputFilmGrain(color, TEXCOORD);
+  return float4(EncodeOutputSDR(color), 1.f);
+}
 
-  const float mid_gray = 0.18f;
-  float mid_gray_out = renodx::lut::Sample(SrcLUT, lut_config, mid_gray).x;
-
-  // NEW INVERSE SCALE
-  float scale = renodx::math::Select(RENODX_TONE_MAP_TYPE == 0, 1.f, ComputeReinhardSmoothClampScale(output_color_bt709, 0.375f, lut_peak));
-  output_color_bt709 = output_color_bt709 * scale;
-  output_color_bt709 = renodx::lut::Sample(SrcLUT, lut_config, output_color_bt709);
-  output_color_bt709 = renodx::math::DivideSafe(output_color_bt709, scale, renodx::math::FLT_MAX);
-
-  if (RENODX_TONE_MAP_TYPE != 2.f) {
-    output_color_bt709 = PreTonemapSliders(output_color_bt709);
-    output_color_bt709 = PostTonemapSliders(output_color_bt709);  // Needs to go before display map to prevent hue clip
+float4 OutputTonemapHDR(noperspective float4 SV_Position: SV_Position,
+                        linear float2 TEXCOORD: TEXCOORD) {
+  const float peak_nits = RENODX_PEAK_WHITE_NITS
+      / max(RENODX_DIFFUSE_WHITE_NITS, 0.000001f);
+  if (RENODX_TONE_MAP_TYPE == 0.f) {
+    float3 color = SampleVanillaOutputLUTACEScc(TEXCOORD, whitePaperNits * 0.01f);
+    return float4(color, 1.f);
   }
-
-  int gamut_compression_mode = (int)(!is_sdr);  // 0 = bt.709, 1 = bt.2020
-  output_color_bt709 = ProcessDisplayMap(output_color_bt709, peak_nits, gamut_compression_mode, 0.18f, 0.18f);
-
-  if (CUSTOM_FILM_GRAIN_STRENGTH != 0) {
-    output_color_bt709 = renodx::effects::ApplyFilmGrain(
-        output_color_bt709.rgb,
-        TEXCOORD.xy,
-        CUSTOM_RANDOM,
-        CUSTOM_FILM_GRAIN_STRENGTH * 0.03f);
-  }
-
-  if (!is_sdr && CUSTOM_TONE_MAP_PARAMETERS == 0 && RENODX_TONE_MAP_TYPE != 2.f) {
-    output_color_bt709 = renodx::color::correct::GammaSafe(output_color_bt709);
-  } else if (is_sdr && (CUSTOM_TONE_MAP_PARAMETERS == 1 || RENODX_TONE_MAP_TYPE == 2.f)) {
-    output_color_bt709 = renodx::color::correct::GammaSafe(output_color_bt709, true);
-  }
-
-  float3 output_color = renodx::draw::SwapChainPass(output_color_bt709, TEXCOORD, swapchainConfig);
-
-  return float4(output_color, 1.f);
+  float3 color = SampleOutputColor(TEXCOORD);
+  color = ApplyOutputToneMap(color, peak_nits, renodx::tonemap::prism::GAMUT_CLIP_BT2020);
+  color = ColorTempAdjustment(color);
+  color = ApplyOutputFilmGrain(color, TEXCOORD);
+  return float4(EncodeOutputHDR(color), 1.f);
 }
 
 #endif  // SRC_MHWILDS_OUTPUT_HLSL_

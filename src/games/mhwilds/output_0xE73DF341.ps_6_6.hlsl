@@ -96,7 +96,7 @@ float4 main(
   SV_Target.z = _74.z;
   SV_Target.w = 1.0f;
 #else
-  SV_Target = OutputTonemap(SV_Position, TEXCOORD);
+  SV_Target = OutputTonemapHDR(SV_Position, TEXCOORD);
 #endif
   return SV_Target;
 }

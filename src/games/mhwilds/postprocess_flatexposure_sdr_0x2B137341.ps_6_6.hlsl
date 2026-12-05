@@ -224,18 +224,6 @@ float4 main(
   CustomVignette(_73);
   _73 *= Exposure;
 
-  // // This should be 1 if 0x4905680A is loaded, since that one handles exposure
-  // float custom_flat_exposure = 1.f;
-
-  // // We check if 0x4905680A has loaded
-  // if (CUSTOM_EXPOSURE_SHADER_DRAW == 0.f) {
-  //   // In case of vanilla
-  //   custom_flat_exposure = 1.f * NormalizeExposure();
-  //   if (CUSTOM_EXPOSURE_TYPE >= 1.f) {
-  //     custom_flat_exposure = FlatExposure();
-  //   }
-  // }
-  
   float4 _81 = RE_POSTPROCESS_Color.Sample(BilinearClamp, float2((screenInverseSize.x * SV_Position.x), (screenInverseSize.y * SV_Position.y)));
 
   //_81 *= custom_flat_exposure;
