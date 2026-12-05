@@ -60,6 +60,7 @@ struct Config {
   float swap_chain_output_dither_bits;       // 0 = none, 8 = 8-bit, 10 = 10-bit, 12 = 12-bit, etc
   float swap_chain_output_dither_amplitude;  // 0 = none, 8 = 8-bit, 10 = 10-bit, 12 = 12-bit, etc
   float swap_chain_output_dither_seed;       // seed for per-pixel dither
+  float swap_chain_clamp_type;               // 0 = max-channel scaling, 1 = per-channel clipping
 };
 
 static const float GAMMA_CORRECTION_NONE = 0;
@@ -101,6 +102,9 @@ static const float SWAP_CHAIN_OUTPUT_PRESET_NONE = -1.f;
 static const float SWAP_CHAIN_OUTPUT_PRESET_SDR = 0.f;
 static const float SWAP_CHAIN_OUTPUT_PRESET_HDR10 = 1.f;
 static const float SWAP_CHAIN_OUTPUT_PRESET_SCRGB = 2.f;
+
+static const float SWAP_CHAIN_CLAMP_TYPE_MAX_CHANNEL = 0.f;
+static const float SWAP_CHAIN_CLAMP_TYPE_PER_CHANNEL = 1.f;
 
 Config BuildConfig() {
   Config config;
@@ -305,6 +309,11 @@ Config BuildConfig() {
 #define RENODX_SWAP_CHAIN_CLAMP_NITS RENODX_PEAK_WHITE_NITS
 #endif
   config.swap_chain_clamp_nits = RENODX_SWAP_CHAIN_CLAMP_NITS;
+
+#if !defined(RENODX_SWAP_CHAIN_CLAMP_TYPE)
+#define RENODX_SWAP_CHAIN_CLAMP_TYPE renodx::draw::SWAP_CHAIN_CLAMP_TYPE_MAX_CHANNEL
+#endif
+  config.swap_chain_clamp_type = RENODX_SWAP_CHAIN_CLAMP_TYPE;
 
 #if !defined(RENODX_SWAP_CHAIN_CLAMP_COLOR_SPACE)
 #define RENODX_SWAP_CHAIN_CLAMP_COLOR_SPACE color::convert::COLOR_SPACE_NONE
@@ -550,8 +559,12 @@ float3 SwapChainPass(float3 color, float2 position, Config config) {
   }
 
   color *= config.swap_chain_scaling_nits;
-  float max_channel = max(max(max(color.r, color.g), color.b), config.swap_chain_clamp_nits);
-  color *= config.swap_chain_clamp_nits / max_channel;  // Clamp UI or Videos
+  if (config.swap_chain_clamp_type == SWAP_CHAIN_CLAMP_TYPE_PER_CHANNEL) {
+    color = min(color, config.swap_chain_clamp_nits);
+  } else {
+    float max_channel = max(max(max(color.r, color.g), color.b), config.swap_chain_clamp_nits);
+    color *= config.swap_chain_clamp_nits / max_channel;  // Clamp UI or Videos
+  }
 
   color = EncodeColor(color, config.swap_chain_encoding);
 
