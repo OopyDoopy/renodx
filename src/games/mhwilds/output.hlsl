@@ -115,6 +115,11 @@ float4 OutputTonemapSDR(noperspective float4 SV_Position: SV_Position,
                         linear float2 TEXCOORD: TEXCOORD) {
   if (RENODX_TONE_MAP_TYPE == 0.f) {
     float3 color = SampleVanillaOutputLUTACEScc(TEXCOORD, 1.f);
+    if (abs(COLOR_TEMP_KELVIN - 65.f) >= 0.005f) {
+      color = renodx::color::srgb::DecodeSafe(color);
+      color = ColorTempAdjustment(color);
+      color = renodx::color::srgb::EncodeSafe(color);
+    }
     return float4(color, 1.f);
   }
   float3 color = SampleOutputColor(TEXCOORD);
@@ -129,11 +134,19 @@ float4 OutputTonemapHDR(noperspective float4 SV_Position: SV_Position,
   const float peak_nits = RENODX_PEAK_WHITE_NITS
       / max(RENODX_DIFFUSE_WHITE_NITS, 0.000001f);
   if (RENODX_TONE_MAP_TYPE == 0.f) {
-    float3 color = SampleVanillaOutputLUTACEScc(TEXCOORD, whitePaperNits * 0.01f);
+    const float input_scale = (CUSTOM_VANILLA_FIXES != 0.f) ? 1.f : (whitePaperNits * 0.01f);
+    float3 color = SampleVanillaOutputLUTACEScc(TEXCOORD, input_scale);
+    if (abs(COLOR_TEMP_KELVIN - 65.f) >= 0.005f) {
+      color = renodx::color::pq::DecodeSafe(color, 100.f);
+      color = renodx::color::bt709::from::BT2020(color);
+      color = ColorTempAdjustment(color);
+      color = renodx::color::bt2020::from::BT709(color);
+      color = renodx::color::pq::EncodeSafe(color, 100.f);
+    }
     return float4(color, 1.f);
   }
   float3 color = SampleOutputColor(TEXCOORD);
-  color = ApplyOutputToneMap(color, peak_nits, renodx::tonemap::prism::GAMUT_CLIP_BT2020);
+  color = ApplyOutputToneMap(color, peak_nits, renodx::tonemap::prism::GAMUT_CLIP_P3);
   color = ColorTempAdjustment(color);
   color = ApplyOutputFilmGrain(color, TEXCOORD);
   return float4(EncodeOutputHDR(color), 1.f);

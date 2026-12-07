@@ -12,6 +12,7 @@
 #define RENODX_MODS_SWAPCHAIN_VERSION 2
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <optional>
 
@@ -94,6 +95,7 @@ int draw_counter = 0;  // Count draws to only run the check after a number of fr
       },                                  \
   }
 float blurred_luminance = 1;
+std::atomic<float> last_lutbuilder_vanilla_fixes = -1.f;
 
 renodx::mods::shader::CustomShaders custom_shaders = {
     // Outputs
@@ -103,6 +105,17 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     OutputShaderEntry(0x8F04163E),
 
     // lutbuilder
+    {
+        0x7B84049A,
+        {
+            .crc32 = 0x7B84049A,
+            .code = __0x7B84049A,
+            .on_drawn = [](auto* cmd_list) {
+              last_lutbuilder_vanilla_fixes.store(shader_injection.vanilla_fixes, std::memory_order_relaxed);
+              return true;
+            },
+        },
+    },
     // LutbuilderShaderEntry(0x7B84049A),
     // LutbuilderShaderEntry(0xC38C23F4),
 
@@ -184,6 +197,44 @@ bool IsPrismDeveloperMenuVisible() {
 
 renodx::utils::settings::Setting* peak_white_nits_setting = nullptr;
 renodx::utils::settings::Setting* diffuse_white_nits_setting = nullptr;
+void OnPresetOff() {
+  renodx::utils::settings::UpdateSetting("ToneMapType", 0.f);
+  renodx::utils::settings::UpdateSetting("ToneMapCurve", 0.f);
+  renodx::utils::settings::UpdateSetting("FxBlurredLuminance", 1.f);
+  renodx::utils::settings::UpdateSetting("ToneMapPeakNits", 47.f);
+  renodx::utils::settings::UpdateSetting("ToneMapGameNits", 203.f);
+  renodx::utils::settings::UpdateSetting("ToneMapUINits", 203.f);
+  renodx::utils::settings::UpdateSetting("SDRLUTEncoding", 1.f);
+  renodx::utils::settings::UpdateSetting("CustomToneMapParameters", 0.f);
+  renodx::utils::settings::UpdateSetting("VanillaFixes", 0.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeExposure", 1.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeHighlights", 50.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeShadows", 50.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeContrast", 50.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeHighlightContrast", 50.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeShadowContrast", 50.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeSaturation", 50.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeHighlightSaturation", 50.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeBlowout", 0.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeFlare", 0.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeMidGrayIn", 0.18f);
+  renodx::utils::settings::UpdateSetting("ColorGradeMidGrayOut", 0.18f);
+  renodx::utils::settings::UpdateSetting("ColorGradeWhitePointKelvin", 65.f);
+  renodx::utils::settings::UpdateSetting("FxFXAA", 1.f);
+  renodx::utils::settings::UpdateSetting("PrismMatrixSource", 0.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeLUTColorStrength", 100.f);
+  renodx::utils::settings::UpdateSetting("FxLUTScaling", 0.f);
+  renodx::utils::settings::UpdateSetting("FxFilmGrain", 0.f);
+  renodx::utils::settings::UpdateSetting("FxVignette", 50.f);
+  renodx::utils::settings::UpdateSetting("FxLensDistortion", 1.f);
+  renodx::utils::settings::UpdateSetting("FxSharpness", 0.f);
+  renodx::utils::settings::UpdateSetting("FxLocalExposureHighlights", 100.f);
+  renodx::utils::settings::UpdateSetting("FxLocalExposureShadows", 100.f);
+  renodx::utils::settings::UpdateSetting("FxLocalExposureDetail", 100.f);
+  renodx::utils::settings::UpdateSetting("FxLocalExposureMidGrey", 100.f);
+
+}
+
 renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
         .key = "SettingsMode",
@@ -205,6 +256,31 @@ renodx::utils::settings::Settings settings = {
         .is_global = true,
         .is_visible = []() { return false; },
       },
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::BUTTON,
+        .label = "Recommended",
+        .section = "Presets",
+        .group = "preset-buttons",
+        .tooltip = "Applies the default recommended RenoDX settings.",
+        .on_change = []() {
+          renodx::utils::settings::ResetSettings();
+        },
+        .is_visible = []() { return last_is_hdr; },
+    },
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::BUTTON,
+        .label = "Vanilla+",
+        .section = "Presets",
+        .group = "preset-buttons",
+        .tooltip = "Fixes the Vanilla HDR code to behave more accurately. This does not fully match SDR.",
+        .on_change = []() {
+          OnPresetOff();
+          renodx::utils::settings::UpdateSetting("VanillaFixes", 1.f);
+          renodx::utils::settings::UpdateSetting("FxBlurredLuminance", 0.f);
+          renodx::utils::settings::UpdateSetting("FxFXAA", 0.f);
+        },
+        .is_visible = []() { return last_is_hdr; },
+    },
     new renodx::utils::settings::Setting{
         .key = "ToneMapType",
       .binding = &shader_injection.tone_map_type,
@@ -242,7 +318,7 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Sets the peak white in nits. Auto uses the detected display peak, or 1000 nits if detection fails.",
         .min = 47.f,
         .max = 10000.f,
-        .is_enabled = []() { return last_is_hdr; },
+        .is_enabled = []() { return last_is_hdr && RENODX_TONE_MAP_TYPE != 0.f; },
         .parse = [](float value) {
           if (value == 47.f && detected_peak_nits.has_value()) {
             peak_white_nits_setting->format =
@@ -270,6 +346,7 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Sets the value of 100% white in nits",
         .min = 80.f,
         .max = 500.f,
+        .is_enabled = []() { return last_is_hdr && RENODX_TONE_MAP_TYPE != 0.f; },
         .is_visible = []() { return last_is_hdr; },
     },
     new renodx::utils::settings::Setting{
@@ -281,6 +358,7 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Sets the brightness of UI and HUD elements in nits",
         .min = 80.f,
         .max = 500.f,
+        .is_enabled = []() { return last_is_hdr && RENODX_TONE_MAP_TYPE != 0.f; },
         .is_visible = []() { return last_is_hdr; },
     },
     new renodx::utils::settings::Setting{
@@ -320,7 +398,32 @@ renodx::utils::settings::Settings settings = {
         .tooltip = "Adjusts the game's tonemapping parameters to be faithful to SDR or to custom values we prefer.",
         .labels = {"Vanilla", "Custom"},
         .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 0.f; },
-        .is_visible = []() { return current_settings_mode >= 1.f && RENODX_TONE_MAP_TYPE == 0.f; },
+        .is_visible = []() { return current_settings_mode >= 1.f && RENODX_TONE_MAP_TYPE == 0.f && !last_is_hdr; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "VanillaFixes",
+        .binding = &shader_injection.vanilla_fixes,
+        .value_type = renodx::utils::settings::SettingValueType::INTEGER,
+        .default_value = 1.f,
+        .can_reset = true,
+        .label = "Vanilla Fixes",
+        .section = "Tone Mapping",
+        .tooltip = "Fixes the broken double tonemap application by removing the first one and replacing the fixed range ACES LUT with a proper peak targeting version. In-game calibration controls updated to use improved versions as well.",
+        .labels = {"Off", "On"},
+        .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 0.f; },
+        .is_visible = []() { return RENODX_TONE_MAP_TYPE == 0.f && last_is_hdr; },
+    },
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::TEXT,
+        .label = "Vanilla Fixes changes will not apply until in-game HDR calibration is run again.",
+        .section = "Tone Mapping",
+        .tint = 0xFF0000,
+        .is_visible = []() {
+          return RENODX_TONE_MAP_TYPE == 0.f
+                 && last_is_hdr
+                 && last_lutbuilder_vanilla_fixes.load(std::memory_order_relaxed)
+                        != shader_injection.vanilla_fixes;
+        },
     },
     new renodx::utils::settings::Setting{
         .key = "FxBlurredLuminance",
@@ -782,43 +885,6 @@ renodx::utils::settings::Settings settings = {
         .section = "About",
     },
 };
-
-void OnPresetOff() {
-  renodx::utils::settings::UpdateSetting("ToneMapType", 0.f);
-  renodx::utils::settings::UpdateSetting("ToneMapCurve", 0.f);
-  renodx::utils::settings::UpdateSetting("FxBlurredLuminance", 1.f);
-  renodx::utils::settings::UpdateSetting("ToneMapPeakNits", 47.f);
-  renodx::utils::settings::UpdateSetting("ToneMapGameNits", 203.f);
-  renodx::utils::settings::UpdateSetting("ToneMapUINits", 203.f);
-  renodx::utils::settings::UpdateSetting("SDRLUTEncoding", 1.f);
-  renodx::utils::settings::UpdateSetting("CustomToneMapParameters", 0.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeExposure", 1.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeHighlights", 50.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeShadows", 50.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeContrast", 50.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeHighlightContrast", 50.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeShadowContrast", 50.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeSaturation", 50.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeHighlightSaturation", 50.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeBlowout", 0.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeFlare", 0.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeMidGrayIn", 0.18f);
-  renodx::utils::settings::UpdateSetting("ColorGradeMidGrayOut", 0.18f);
-  renodx::utils::settings::UpdateSetting("ColorGradeWhitePointKelvin", 65.f);
-  renodx::utils::settings::UpdateSetting("FxFXAA", 1.f);
-  renodx::utils::settings::UpdateSetting("PrismMatrixSource", 0.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeLUTColorStrength", 100.f);
-  renodx::utils::settings::UpdateSetting("FxLUTScaling", 0.f);
-  renodx::utils::settings::UpdateSetting("FxFilmGrain", 0.f);
-  renodx::utils::settings::UpdateSetting("FxVignette", 50.f);
-  renodx::utils::settings::UpdateSetting("FxLensDistortion", 1.f);
-  renodx::utils::settings::UpdateSetting("FxSharpness", 0.f);
-  renodx::utils::settings::UpdateSetting("FxLocalExposureHighlights", 100.f);
-  renodx::utils::settings::UpdateSetting("FxLocalExposureShadows", 100.f);
-  renodx::utils::settings::UpdateSetting("FxLocalExposureDetail", 100.f);
-  renodx::utils::settings::UpdateSetting("FxLocalExposureMidGrey", 100.f);
-
-}
 
 void OnPresent(
     reshade::api::command_queue* queue,

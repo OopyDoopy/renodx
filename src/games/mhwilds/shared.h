@@ -23,6 +23,7 @@
 #define COLOR_TEMP_KELVIN                      shader_injection.color_temp_kelvin
 #define RENODX_SDR_ENCODING                    shader_injection.sdr_encoding
 #define CUSTOM_TONE_MAP_PARAMETERS             shader_injection.tone_map_parameters
+#define CUSTOM_VANILLA_FIXES                   shader_injection.vanilla_fixes
 #define RENODX_RENO_DRT_TONE_MAP_METHOD        renodx::tonemap::renodrt::config::tone_map_method::HERMITE_SPLINE
 #define RENODX_RENO_DRT_NEUTRAL_SDR_TONE_MAP_METHOD   renodx::tonemap::renodrt::config::tone_map_method::HERMITE_SPLINE
 #define RENODX_RENO_DRT_WHITE_CLIP             100.f
@@ -74,10 +75,11 @@ struct ShaderInjectData {
   float tone_map_mid_gray_out;
   float prism_matrix_source;
   float color_temp_kelvin;
+  float vanilla_fixes;
 };
 
 #ifdef __cplusplus
-static_assert(sizeof(ShaderInjectData) == 32u * sizeof(float));
+static_assert(sizeof(ShaderInjectData) == 33u * sizeof(float));
 #endif
 
 #ifndef __cplusplus

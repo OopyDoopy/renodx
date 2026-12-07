@@ -173,15 +173,17 @@ float3 ApplyYChromaScale(float3 color, float chroma_scale, Config config) {
       chroma_scale = 1.f + (headroom > 0.f ? renodx::tonemap::Neutwo(chroma_scale - 1.f, headroom) : 0.f);
     }
   }
-  if (IsGamutClipMode(config.gamut_compression_mode)) {
+  if (chroma_scale > 1.f && IsGamutClipMode(config.gamut_compression_mode)) {
     const float peak = max(config.tone_map_peak, 1e-6f);
     const float3 origin = BT709ToCompressionTarget(mul(config.outset_matrix, neutral), config.gamut_compression_mode);
     const float3 delta = BT709ToCompressionTarget(mul(config.outset_matrix, direction), config.gamut_compression_mode);
-    if (all(origin >= 0.f) && all(origin <= peak)) {
+    if (all(origin >= 0.f)) {
+      float boundary = 1e30f;
       [unroll] for (int i = 0; i < 3; ++i) {
-        if (delta[i] < 0.f) chroma_scale = min(chroma_scale, origin[i] / -delta[i]);
-        else if (delta[i] > 0.f) chroma_scale = min(chroma_scale, (peak - origin[i]) / delta[i]);
+        if (delta[i] < 0.f) boundary = min(boundary, origin[i] / -delta[i]);
+        else if (delta[i] > 0.f) boundary = min(boundary, max(peak - origin[i], 0.f) / delta[i]);
       }
+      chroma_scale = min(chroma_scale, max(1.f, boundary));
     }
   }
   return mad(direction, chroma_scale, neutral);
@@ -472,13 +474,13 @@ float3 CompressOutputGamut(float3 color, Config config) {
   }
   const float3 neutral = YNeutral(recovered_y, config);
   const float3 origin = BT709ToCompressionTarget(mul(config.outset_matrix, neutral), config.gamut_compression_mode);
-  if (any(origin < 0.f) || any(origin > peak)) return color;
+  if (any(origin < 0.f)) return color;
   const float3 delta = target - origin;
   float demand = 0.f;
   [unroll] for (int i = 0; i < 3; ++i) {
     if (delta[i] == 0.f) continue;
     const float room = delta[i] < 0.f ? origin[i] : peak - origin[i];
-    if (room == 0.f) return neutral;
+    if (room <= 0.f) return neutral;
     // The first cube face hit sets the limit; do not round off cube corners.
     demand = max(demand, abs(delta[i]) / room);
   }
