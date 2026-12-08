@@ -49,8 +49,7 @@ float4 main(
       _35 = min(1.0f, max(0.0f, dot(float3(1.164383053779602f, 2.0172319412231445f, 0.0f), float3(_17, _20, _22))));
     } else {
       // YCbCrLimited removes the 16/255 offset itself
-      float3 video_color = renodx::color::bt709::from::YCbCrLimited(float3(_17 + 0.0625f, _18.x, _18.y));
-      video_color = saturate((video_color - CUSTOM_VIDEO_BLACK_FLOOR) / (1.f - CUSTOM_VIDEO_BLACK_FLOOR));
+      float3 video_color = saturate(renodx::color::bt709::from::YCbCrLimited(float3(_17 + 0.0625f, _18.x, _18.y)));
       _33 = video_color.r;
       _34 = video_color.g;
       _35 = video_color.b;
