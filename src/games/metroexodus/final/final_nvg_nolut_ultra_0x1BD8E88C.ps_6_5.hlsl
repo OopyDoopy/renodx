@@ -1,5 +1,7 @@
+#define USE_NO_FADE
 #define USE_NVG
 #define USE_NO_LUT
+#define OVERLAY_GOGGLE_OUTER t6
 #include "./tonemap.hlsli"
 
 #if 0

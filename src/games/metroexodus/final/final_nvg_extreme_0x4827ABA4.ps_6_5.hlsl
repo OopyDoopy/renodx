@@ -1,4 +1,5 @@
 #define USE_NVG
+#define OVERLAY_GOGGLE_OUTER t7
 #include "./tonemap.hlsli"
 
 #if 0
