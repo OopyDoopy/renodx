@@ -1,4 +1,4 @@
-#include "../shared.h"
+#include "../common.hlsl"
 
 Texture2D<min16float4> t0 : register(t0);
 
@@ -27,16 +27,12 @@ float4 main(
   float _75;
   min16float4 _9 = t0.Sample(s5, float2(TEXCOORD.x, TEXCOORD.y));
   _21 = float(_9.w) * TEXCOORD_2.w;
+  if (CUSTOM_VIDEO != 0.f) {
+    return ProcessCustomVideoUI(float3(float(_9.x) * TEXCOORD_2.z, float(_9.y) * TEXCOORD_2.y, float(_9.z) * TEXCOORD_2.x), _21);
+  }
   _25 = max(6.103519990574569e-05f, ((float(_9.x) * TEXCOORD_2.z) * _21));
   _26 = max(6.103519990574569e-05f, ((float(_9.y) * TEXCOORD_2.y) * _21));
   _27 = max(6.103519990574569e-05f, ((float(_9.z) * TEXCOORD_2.x) * _21));
-  if (CUSTOM_VIDEO != 0 && RENODX_TONE_MAP_TYPE != 0) {
-    float3 color = float3(_25, _26, _27);
-    float3 linear_color = renodx::color::srgb::Decode(color);
-    linear_color = saturate(linear_color);
-    float3 pq_color = renodx::color::pq::Encode(renodx::color::bt2020::from::BT709(linear_color), RENODX_GRAPHICS_WHITE_NITS);
-    return float4(pq_color, saturate(_21));
-  }
   _49 = select((_25 > 0.040449999272823334f), exp2(log2((_25 * 0.9478672742843628f) + 0.05213269963860512f) * 2.4000000953674316f), (_25 * 0.07739938050508499f));
   _50 = select((_26 > 0.040449999272823334f), exp2(log2((_26 * 0.9478672742843628f) + 0.05213269963860512f) * 2.4000000953674316f), (_26 * 0.07739938050508499f));
   _51 = select((_27 > 0.040449999272823334f), exp2(log2((_27 * 0.9478672742843628f) + 0.05213269963860512f) * 2.4000000953674316f), (_27 * 0.07739938050508499f));

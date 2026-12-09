@@ -1,148 +1,27 @@
 #include "../shared.h"
-#include "../psychov_custom.hlsl"
 #include "../common.hlsl"
 
-#ifdef USE_LOW
-Texture2D<min16float4> t0 : register(t0);
-
-Texture2D<min16float4> t1 : register(t1);
-
-Texture3D<min16float4> t2 : register(t2);
-
-Texture2D<float4> t3 : register(t3);
-
-Texture2D<min16float4> t4 : register(t4);
-
-Texture2D<float4> t5 : register(t5);
-
-Texture2D<float4> t6 : register(t6);
-#elif defined(USE_NO_LUT)
-Texture2D<float2> t0 : register(t0);
-
-Texture2D<min16float4> t1 : register(t1);
-
-Texture2D<min16float4> t2 : register(t2);
-
-Texture2D<float4> t3 : register(t3);
-
-Texture2D<float> t4 : register(t4);
-
-Texture2D<min16float4> t5 : register(t5);
-
-Texture2D<float4> t6 : register(t6);
-
-Texture2D<float4> t7 : register(t7);
-
-Texture2D<float4> t8 : register(t8);
-#elif defined(USE_SHIFTED_LUT)
-Texture2D<float2> t0 : register(t0);
-
-Texture2D<min16float4> t1 : register(t1);
-
-Texture2D<min16float4> t2 : register(t2);
-
-Texture3D<min16float4> t3 : register(t3);
-
-Texture2D<float4> t4 : register(t4);
-
-Texture2D<min16float4> t5 : register(t5);
-
-Texture2D<float4> t6 : register(t6);
-
-Texture2D<float4> t7 : register(t7);
-#else
-
-Texture2D<float2> t0 : register(t0);
-
-Texture2D<min16float4> t1 : register(t1);
-
-Texture2D<min16float4> t2 : register(t2);
-
-#if defined(USE_NVG_DUAL) && !defined(USE_GASMASK) && !defined(USE_SHIFTED_LUT)
-Texture2D<float4> t3 : register(t3);
-
-Texture2D<float> t4 : register(t4);
-
-Texture2D<min16float4> t5 : register(t5);
-#else
-Texture3D<min16float4> t3 : register(t3);
-
-Texture2D<float4> t4 : register(t4);
-
-Texture2D<float> t5 : register(t5);
-#endif
-
-Texture2D<min16float4> t6 : register(t6);
-
-Texture2D<float4> t7 : register(t7);
-
-Texture2D<float4> t8 : register(t8);
-
-#if defined(USE_GASMASK) && (defined(USE_NVG) || defined(USE_NVG_DUAL))
-Texture2D<float4> t9 : register(t9);
-#endif
-
-#if defined(USE_GASMASK) && (defined(USE_NVG) || defined(USE_NVG_DUAL))
-Texture2D<float4> t10 : register(t10);
-#endif
-#endif
-
-cbuffer cb1 : register(b1) {
-  float4 cb_instance_000 : packoffset(c000.x);
-  float4 cb_instance_016 : packoffset(c001.x);
+static const float3x3 CUSTOM_PRISM_INSET = {
+  0.579479914f, 0.374371692f, 0.046148397f,
+  0.080419268f, 0.831769730f, 0.087811001f,
+  0.036042467f, 0.131647981f, 0.832309538f
 };
-
-cbuffer cb8 : register(b8) {
-  float4 cb_misc_000 : packoffset(c000.x);
-  float4 cb_misc_016 : packoffset(c001.x);
-  float4 cb_misc_032 : packoffset(c002.x);
-  float4 cb_misc_048 : packoffset(c003.x);
-  float4 cb_misc_064 : packoffset(c004.x);
-  float4 cb_misc_080 : packoffset(c005.x);
-  row_major float4x4 cb_misc_096 : packoffset(c006.x);
-  float4 cb_misc_160 : packoffset(c010.x);
-  float4 cb_misc_176 : packoffset(c011.x);
-  float4 cb_misc_192 : packoffset(c012.x);
-  float4 cb_misc_208 : packoffset(c013.x);
-  float4 cb_misc_224 : packoffset(c014.x);
-  float4 cb_misc_240 : packoffset(c015.x);
-  float4 cb_misc_256 : packoffset(c016.x);
-  float4 cb_misc_272 : packoffset(c017.x);
-  float4 cb_misc_288 : packoffset(c018.x);
-  float4 cb_misc_304 : packoffset(c019.x);
-  float4 cb_misc_320 : packoffset(c020.x);
-  float4 cb_misc_336 : packoffset(c021.x);
-  float4 cb_misc_352 : packoffset(c022.x);
-  float4 cb_misc_368 : packoffset(c023.x);
-  float4 cb_misc_384 : packoffset(c024.x);
-  float4 cb_misc_400 : packoffset(c025.x);
-  float4 cb_misc_416 : packoffset(c026.x);
-  float4 cb_misc_432 : packoffset(c027.x);
-  row_major float4x4 cb_misc_448 : packoffset(c028.x);
-  int4 cb_misc_512 : packoffset(c032.x);
-  float4 cb_misc_528 : packoffset(c033.x);
-  float4 cb_misc_544 : packoffset(c034.x);
-  float4 cb_misc_560 : packoffset(c035.x);
-  float4 cb_misc_576 : packoffset(c036.x);
-  float4 cb_misc_592 : packoffset(c037.x);
-  row_major float3x4 cb_misc_608 : packoffset(c038.x);
-  row_major float3x4 cb_misc_656 : packoffset(c041.x);
-  float4 cb_misc_704 : packoffset(c044.x);
-  float4 cb_misc_720 : packoffset(c045.x);
-  float4 cb_misc_736 : packoffset(c046.x);
-  float4 cb_misc_752 : packoffset(c047.x);
-  float4 cb_misc_768 : packoffset(c048.x);
-  float4 cb_misc_784[4] : packoffset(c049.x);
+static const float3x3 CUSTOM_PRISM_INSET_TO_XYZ = {
+  0.688188637f, 0.093439513f, 0.168827776f,
+  0.264387373f, 0.741796144f, -0.006183517f,
+  -0.034824251f, -0.022460100f, 1.146342119f
 };
-
-SamplerState s5 : register(s5);
-
-SamplerState s6 : register(s6);
+static const float3x3 CUSTOM_PRISM_OUTSET = {
+  1.841297735f, -0.826391411f, -0.014906333f,
+  -0.172487462f, 1.300086474f, -0.127599012f,
+  -0.052453185f, -0.169850960f, 1.222304163f
+};
 
 #define APPLY_METRO_SDR_TOE_ADJUSTED(T)                                                                                                              \
   T MetroSDRToeAdjusted(T x) {                                                                                                                       \
-    T num = (((8.468000411987305f * x + 1.0f) * x - 0.002956999931484461f) * x + 0.00010040000051958486f) * x;                                       \
-    T den = (((8.360400199890137f * x + 1.822700023651123f) * x + 0.21889999508857727f) * x - 0.0021170000545680523f) * x + 0.00003673000173876062f; \
+    T x_pos = max(x, 0.f);                                                                                                                           \
+    T num = (((8.468000411987305f * x_pos + 1.0f) * x_pos - 0.002956999931484461f) * x_pos + 0.00010040000051958486f) * x_pos;                       \
+    T den = (((8.360400199890137f * x_pos + 1.822700023651123f) * x_pos + 0.21889999508857727f) * x_pos - 0.0021170000545680523f) * x_pos + 0.00003673000173876062f; \
     return saturate(num / den);                                                                                                                      \
   }
 
@@ -166,9 +45,10 @@ APPLY_METRO_SDR_TOE_ADJUSTED_LINEAR(float3)
     static const float x0 = 0.1225084847f;              \
     static const float y0 = 0.1687209879f;              \
     static const float m = 1.879975882f;                \
-    T y_curve = MetroSDRToeAdjustedLinear(x);           \
-    T y_line = mad(x - x0, m, y0);                      \
-    return lerp(y_curve, y_line, step(x0, x));          \
+    T ax = abs(x);                                      \
+    T y_curve = MetroSDRToeAdjustedLinear(ax);          \
+    T y_line = mad(ax - x0, m, y0);                     \
+    return sign(x) * lerp(y_curve, y_line, step(x0, ax)); \
   }
 
 APPLY_METRO_SDR_TOE_ADJUSTED_LINEAR_EXTENDED(float)
@@ -176,23 +56,12 @@ APPLY_METRO_SDR_TOE_ADJUSTED_LINEAR_EXTENDED(float3)
 
 #undef APPLY_METRO_SDR_TOE_ADJUSTED_LINEAR_EXTENDED
 
-float3 ImprovedBloom(float3 color, float2 uv, inout float ui_blend1) {
-#ifdef USE_LOW
-  Texture2D<min16float4> texture1 = t4;
-  Texture2D<float4> texture2 = t3;
-#elif defined(USE_SHIFTED_LUT)
-  Texture2D<min16float4> texture1 = t5;
-  Texture2D<float4> texture2 = t4;
-#elif defined(USE_NO_LUT) || (defined(USE_NVG_DUAL) && !defined(USE_GASMASK))
-  Texture2D<min16float4> texture1 = t5;
-  Texture2D<float4> texture2 = t3;
-#else
-  Texture2D<min16float4> texture1 = t6;
-  Texture2D<float4> texture2 = t4;
-#endif
-
-  float _17 = uv.x;
-  float _18 = uv.y;
+float3 ImprovedBloom(float3 color, float2 scene_uv, float2 screen_uv, inout float ui_blend1) {
+  const bool use_energy_conserving_bloom = (CUSTOM_BLOOM_TYPE == CUSTOM_BLOOM_TYPE_ENERGY_CONSERVING);
+  const float bloom_strength = CUSTOM_BLOOM_STRENGTH;
+  const float lens_dirt_strength = CUSTOM_LENS_DIRT_STRENGTH;
+  float _17 = scene_uv.x;
+  float _18 = scene_uv.y;
 
   float _693 = color.x;
   float _694 = color.y;
@@ -200,33 +69,43 @@ float3 ImprovedBloom(float3 color, float2 uv, inout float ui_blend1) {
 
   float _698_luma = min(dot(float3(float(_693), float(_694), float(_695)), float3(0.29907227f, 0.58691406f, 0.11401367f)), 0.9999f);
   float _698 = 1.0f / (1.0f - _698_luma);
-  float4 _715 = texture2.Sample(s5, float2(_17, (((cb_misc_016.x / cb_misc_016.y) * (_18 + -0.5f)) + 0.5f)));
+  float4 _715 = DIRT_TEX.Sample(s5, float2(_17, (((cb_misc_016.x / cb_misc_016.y) * (_18 + -0.5f)) + 0.5f)));
   float _720 = _17 - cb_misc_000.x;
   float _721 = _18 - cb_misc_000.y;
-  min16float4 _722 = texture1.Sample(s6, float2(_720, _721));
+  min16float4 _722 = BLOOM_TEX.Sample(s6, float2(_720, _721));
   float _726 = cb_misc_000.y + _18;
-  min16float4 _727 = texture1.Sample(s6, float2(_720, _726));
+  min16float4 _727 = BLOOM_TEX.Sample(s6, float2(_720, _726));
   float _734 = cb_misc_000.x + _17;
-  min16float4 _735 = texture1.Sample(s6, float2(_734, _726));
-  min16float4 _742 = texture1.Sample(s6, float2(_734, _721));
+  min16float4 _735 = BLOOM_TEX.Sample(s6, float2(_734, _726));
+  min16float4 _742 = BLOOM_TEX.Sample(s6, float2(_734, _721));
+  float3 scene_linear = min(_698 * float3(_693, _694, _695), 16384.0f);
+  float3 bloom_sum = float3(
+      (_727.x + _722.x) + (_735.x + _742.x),
+      (_727.y + _722.y) + (_735.y + _742.y),
+      (_727.z + _722.z) + (_735.z + _742.z));
   float _756 = exp2(cb_misc_336.y);
-  float _759 = float((_756 * 0.0416666679084301f) * (((_715.w * 20.0f) * cb_instance_016.x) + 1.0f));
-  float _763 = float(_759 * (((_727.x + _722.x) + _735.x) + _742.x));
-  float _764 = float(_759 * (((_727.y + _722.y) + _735.y) + _742.y));
-  float _765 = float(_759 * (((_727.z + _722.z) + _735.z) + _742.z));
-  float _766 = _763 + min(_698 * float(_693), 16384.0f);
-  float _767 = _764 + min(_698 * float(_694), 16384.0f);
-  float _768 = _765 + min(_698 * float(_695), 16384.0f);
-  float _775 = cb_misc_320.x - _17;
-  float _777 = (cb_misc_000.w / cb_misc_000.z) * (cb_misc_320.y - _18);
+  float dirt_mult = ((_715.w * 20.0f * lens_dirt_strength) * cb_instance_016.x) + 1.0f;
+  float bloom_weight = (4.0f * 0.0416666679084301f) * dirt_mult * bloom_strength;
+  float3 bloom_radiance = (0.25f * _756) * bloom_sum;
+  float3 bloom_contrib;
+  float3 combined;
+  if (use_energy_conserving_bloom) {
+    float blend = saturate(bloom_weight);
+    bloom_contrib = bloom_radiance * blend;
+    combined = lerp(scene_linear, bloom_radiance, blend);
+  } else {
+    bloom_contrib = bloom_radiance * bloom_weight;
+    combined = scene_linear + bloom_contrib;
+  }
+  float _775 = cb_misc_320.x - screen_uv.x;
+  float _777 = (cb_misc_000.w / cb_misc_000.z) * (cb_misc_320.y - screen_uv.y);
   float _787 = saturate((sqrt((_777 * _777) + (_775 * _775)) - (cb_misc_320.z * 0.949999988079071f)) / (cb_misc_320.z * 0.09999996423721313f));
   float _793 = ((_787 * _787) * (3.0f - (_787 * 2.0f))) * cb_misc_320.w;
-  float _803 = (((_763 / _756) - _766) * _793) + _766;
-  float _804 = (((_764 / _756) - _767) * _793) + _767;
-  float _805 = (((_765 / _756) - _768) * _793) + _768;
+  float3 scope_bloom = (0.0416666679084301f * dirt_mult) * bloom_sum;
+  float3 out_color = lerp(combined, scope_bloom, _793);
 
   ui_blend1 = _793;
-  return float3(_803, _804, _805);
+  return out_color;
 }
 
 float3 VanillaHDRTonemap(float3 untonemapped) {
@@ -238,76 +117,51 @@ float3 VanillaHDRTonemap(float3 untonemapped) {
   return tonemapped_bt709;
 }
 
-float ComputeReinhardSmoothClampScale(float3 untonemapped, float rolloff_start = 0.375f, float output_max = 1.f, float white_clip = 100.f) {
+float ComputeCInfinityReinhardSmoothClampScale(float3 untonemapped, float rolloff_start = 0.375f, float output_max = 1.f, float white_clip = 100.f) {
   float peak = renodx::math::Max(untonemapped);
-  float mapped_peak = renodx::tonemap::ReinhardPiecewiseExtended(peak, white_clip, output_max, rolloff_start);
-  float scale = renodx::math::DivideSafe(mapped_peak, peak, 1.f);
-
-  return scale;
-}
-
-float ComputeNeutwoSmoothClampScale(float3 untonemapped, float output_max = 1.f, float white_clip = 100.f) {
-  float peak = renodx::math::Max(untonemapped);
-  float mapped_peak = renodx::tonemap::Neutwo(peak, output_max, white_clip);
+  float mapped_peak = renodx::tonemap::prism::ApplyReinhardCInfinityShoulder(peak, output_max, rolloff_start, white_clip);
   float scale = renodx::math::DivideSafe(mapped_peak, peak, 1.f);
 
   return scale;
 }
 
 float3 VanillaLUTSample(float3 color) {
-#ifdef USE_LOW
-  float4 lut_sampled = t2.Sample(s6, color.zyx);
-  float3 lut_corrected = (color + -1.0f) + (lut_sampled.zyx * 2.0f);
-  return lut_corrected;
-#elif defined(USE_NO_LUT)
-  return color;
-#elif defined(USE_NVG_DUAL) && !defined(USE_GASMASK) && !defined(USE_SHIFTED_LUT)
-  return color;  // No LUT for dual NVG (t3 is shape mask, not color LUT)
+#if HAS_LUT
+  float4 lut_sampled = LUT_TEX.Sample(s6, color.zyx);
+  return max(0.f, (color - 1.f) + lut_sampled.zyx * 2.f);
 #else
-  float4 lut_sampled = t3.Sample(s6, color.zyx);
-  float3 lut_corrected = (color + -1.0f) + (lut_sampled.zyx * 2.0f);
-  return lut_corrected;
+  return color;
 #endif
 }
 
-float3 ImprovedLUTSample(float3 color, float mid_gray = 0.18f) {
+float3 ImprovedLUTSample(float3 color, float3 mid_gray_lut_linear, float mid_gray, float lut_white_y, bool is_hdr) {
   const float black_floor = 0.0001f;
-  float3 lut_corrected = VanillaLUTSample(color);
+  float3 lut_srgb = VanillaLUTSample(color);
+  float3 lut_linear = renodx::color::srgb::DecodeSafe(lut_srgb);
+  bool use_gamma = is_hdr && (RENODX_TONE_MAP_TYPE != RENODX_TONE_MAP_TYPE_VANILLA) && (RENODX_GAMMA_CORRECTION == 1.f);
+  const float gamma = 2.2f;
 
   if (CUSTOM_LUT_SCALING != 0.f && mid_gray > black_floor) {
-    float3 lutWhite = saturate(VanillaLUTSample(1.f));
-    float lutWhiteY = renodx::color::y::from::BT709(renodx::color::srgb::DecodeSafe(lutWhite));
-    if (lutWhiteY < mid_gray) {
-      return lut_corrected;
+    if (lut_white_y >= mid_gray) {
+      float3 lut_work = use_gamma ? renodx::color::gamma::DecodeSafe(lut_srgb, gamma) : lut_linear;
+      float3 lut_black_srgb = saturate(VanillaLUTSample(0.f));
+      float3 lut_black_work = use_gamma ? renodx::color::gamma::DecodeSafe(lut_black_srgb, gamma)
+                                       : renodx::color::srgb::DecodeSafe(lut_black_srgb);
+      float3 lut_mid_work = max(mid_gray_lut_linear, 0.f);
+      if (use_gamma) {
+        lut_mid_work = renodx::color::correct::GammaSafe(lut_mid_work, false, gamma);
+      }
+      float3 safe_black = min(lut_black_work, lut_mid_work);
+      float3 range = lut_mid_work - safe_black;
+      float3 u = select(range > 1e-5f, saturate((lut_work - safe_black) / max(range, 1e-5f)), 1.f);
+      float3 falloff = (1.f - u) * (1.f - u);
+      float3 unclamped_work = max(0.f, lut_work - safe_black * falloff);
+      float3 scaled_work = lerp(lut_work, unclamped_work, saturate(CUSTOM_LUT_SCALING));
+      lut_linear = use_gamma ? renodx::color::correct::GammaSafe(scaled_work, true, gamma) : scaled_work;
     }
-
-    float3 lutBlack = saturate(VanillaLUTSample(0.f));
-    float3 lutMid = saturate(VanillaLUTSample(lutBlack));
-
-    const bool use_lms = RENODX_TONE_MAP_TYPE == 2.f;
-    float3 lut_corrected_scaled = use_lms ? renodx::color::lms::from::BT709(lut_corrected) / LMS_WHITE : lut_corrected;
-    float3 lut_black_scaled = use_lms ? renodx::color::lms::from::BT709(lutBlack) / LMS_WHITE : lutBlack;
-    float3 lut_mid_scaled = use_lms ? renodx::color::lms::from::BT709(lutMid) / LMS_WHITE : lutMid;
-    float3 neutral_scaled = use_lms ? renodx::color::lms::from::BT709(color) / LMS_WHITE : color;
-
-    float3 unclamped_scaled = lut_corrected_scaled;
-    if (RENODX_GAMMA_CORRECTION == 1) {
-      lut_black_scaled = EncodeLUTGammaCorrected(lut_black_scaled);
-      lut_mid_scaled = EncodeLUTGammaCorrected(lut_mid_scaled);
-      lut_corrected_scaled = EncodeLUTGammaCorrected(lut_corrected_scaled);
-      neutral_scaled = EncodeLUTGammaCorrected(neutral_scaled);
-      unclamped_scaled = DecodeLUTGammaCorrected(Unclamp(lut_corrected_scaled, lut_black_scaled, lut_mid_scaled, neutral_scaled, use_lms));
-    } else {
-      unclamped_scaled = Unclamp(lut_corrected_scaled, lut_black_scaled, lut_mid_scaled, neutral_scaled, use_lms);
-    }
-    float3 unclamped_gamma = use_lms ? renodx::color::bt709::from::LMS(unclamped_scaled * LMS_WHITE) : unclamped_scaled;
-
-    float3 lut_scaled = lerp(lut_corrected, unclamped_gamma, saturate(CUSTOM_LUT_SCALING));
-    lut_corrected = lut_scaled;
-    // lut_corrected = renodx::color::srgb::EncodeSafe(ProcessGammaCorrection(renodx::color::srgb::DecodeSafe(lut_corrected), true));
   }
 
-  return lut_corrected;
+  return lut_linear;
 }
 
 // Overlay textures per variant come from the OVERLAY_* defines
@@ -340,166 +194,214 @@ float3 ApplyGasMask(float3 tonemapped_srgb, float4 mask, float4 mask_normal) {
   return float3(_994, _995, _996);
 }
 
-float4 RenoDX(float3 input_color, float2 uv, float ui_blend2) {
-  float ui_blend1 = 0.0f;
-  float3 untonemapped_linear = ImprovedBloom(input_color, uv, ui_blend1);
+// Scene UV carries refraction and distortion. Screen UV keeps the UI and overlays fixed.
+float4 ProcessFinalPixel(half3 scene_color, float2 scene_uv, float2 screen_uv, float dof_amount) {
+  const bool use_bt709_prism = (CUSTOM_PRISM_PRIMARIES == CUSTOM_PRISM_PRIMARIES_VANILLA);
+  float3x3 prism_inset = CUSTOM_PRISM_INSET;
+  float3x3 prism_outset = CUSTOM_PRISM_OUTSET;
+  float3x3 prism_inset_to_xyz = CUSTOM_PRISM_INSET_TO_XYZ;
+  if (use_bt709_prism) {
+    prism_inset = renodx::color::IDENTITY_MAT;
+    prism_outset = renodx::color::IDENTITY_MAT;
+    prism_inset_to_xyz = renodx::color::BT709_TO_XYZ_MAT;
+  }
+  const bool is_hdr = RENODX_OUTPUT_MODE == OUTPUT_MODE_HDR;
+  const bool is_vanilla = RENODX_TONE_MAP_TYPE == RENODX_TONE_MAP_TYPE_VANILLA;
+  float ui_blend1 = 0.f;
+  float3 untonemapped_linear = ImprovedBloom(scene_color, scene_uv, screen_uv, ui_blend1);
 
   static const float mid_gray = 0.1225084847f;
   static const float mid_gray_adjusted = MetroSDRToeAdjustedLinearExtended(mid_gray);
   static const float3 mid_gray_adjusted_lms = renodx::color::lms::from::BT709(mid_gray_adjusted);
-  static const float mid_gray_scale = mid_gray_adjusted / mid_gray;
 
-  float3 calculated_peak = RENODX_PEAK_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS;
-  calculated_peak = ProcessGammaCorrection(calculated_peak, true);
+  float3 calculated_peak = is_hdr
+      ? ProcessGammaCorrection(RENODX_PEAK_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS, true, 2.2f, prism_inset, prism_outset)
+      : 1.f;
 
-  float3 tonemapped_linear = untonemapped_linear;
-  if (RENODX_TONE_MAP_TYPE == 1) {
+  float3 tonemapped_linear = is_vanilla
+      ? (is_hdr ? renodx::color::srgb::DecodeSafe(max(0.f, VanillaHDRTonemap(untonemapped_linear)))
+                : MetroSDRToeAdjustedLinear(untonemapped_linear))
+      : untonemapped_linear;
+  if (!is_vanilla && use_bt709_prism) {
     tonemapped_linear = MetroSDRToeAdjustedLinearExtended(untonemapped_linear);
-  } else {
-    float3 untonemapped_linear_lms = renodx::color::lms::from::BT709(untonemapped_linear);
-    float3 tonemapped_linear_lms = MetroSDRToeAdjustedLinearExtended(untonemapped_linear_lms / LMS_WHITE) * LMS_WHITE;
-    tonemapped_linear = renodx::color::bt709::from::LMS(tonemapped_linear_lms);
-
-    // float3 untonemapped_linear_adjusted = untonemapped_linear * mid_gray_scale;
-    // float3 untonemapped_linear_adjusted_lms = renodx::color::lms::from::BT709(untonemapped_linear_adjusted);
-    // float3 untonemapped_linear_contrasted_lms;
-    // untonemapped_linear_contrasted_lms.x = renodx::color::grade::ContrastSafe(untonemapped_linear_adjusted_lms.x / LMS_WHITE.x, 1.48f, mid_gray_adjusted_lms.x / LMS_WHITE.x) * LMS_WHITE.x;
-    // untonemapped_linear_contrasted_lms.y = renodx::color::grade::ContrastSafe(untonemapped_linear_adjusted_lms.y / LMS_WHITE.y, 1.48f, mid_gray_adjusted_lms.y / LMS_WHITE.y) * LMS_WHITE.y;
-    // untonemapped_linear_contrasted_lms.z = renodx::color::grade::ContrastSafe(untonemapped_linear_adjusted_lms.z / LMS_WHITE.z, 1.48f, mid_gray_adjusted_lms.z / LMS_WHITE.z) * LMS_WHITE.z;
-    // float3 untonemapped_linear_contrasted = renodx::color::bt709::from::LMS(untonemapped_linear_contrasted_lms);
-
-    // tonemapped_linear = untonemapped_linear_contrasted;
+  } else if (!is_vanilla) {
+    float3 untonemapped_linear_prism = mul(prism_inset, untonemapped_linear);
+    float3 tonemapped_linear_prism = MetroSDRToeAdjustedLinearExtended(untonemapped_linear_prism);
+    tonemapped_linear = mul(prism_outset, tonemapped_linear_prism);
   }
 
 #if defined(OVERLAY_GOGGLE) || defined(OVERLAY_GOGGLE_OUTER) || defined(OVERLAY_MASK)
   // Inner goggle, outer goggle, gas mask on top.
   float3 overlay_srgb = renodx::color::srgb::EncodeSafe(tonemapped_linear);
 #ifdef OVERLAY_GOGGLE
-  overlay_srgb = ApplyGoggle(overlay_srgb, OVERLAY_GOGGLE.Sample(s5, uv), 0.125f);
+  overlay_srgb = ApplyGoggle(overlay_srgb, OVERLAY_GOGGLE.Sample(s5, screen_uv), 0.125f);
 #endif
 #ifdef OVERLAY_GOGGLE_OUTER
-  overlay_srgb = ApplyGoggle(overlay_srgb, OVERLAY_GOGGLE_OUTER.Sample(s5, uv), 0.0375f);
+  overlay_srgb = ApplyGoggle(overlay_srgb, OVERLAY_GOGGLE_OUTER.Sample(s5, screen_uv), 0.0375f);
 #endif
 #ifdef OVERLAY_MASK
-  overlay_srgb = ApplyGasMask(overlay_srgb, OVERLAY_MASK.Sample(s5, uv), OVERLAY_MASK_NORMAL.Sample(s5, uv));
+  overlay_srgb = ApplyGasMask(overlay_srgb, OVERLAY_MASK.Sample(s5, screen_uv), OVERLAY_MASK_NORMAL.Sample(s5, screen_uv));
 #endif
   tonemapped_linear = renodx::color::srgb::DecodeSafe(overlay_srgb);
 #endif
 
-  float3 sanitized_tonemapped_linear =
-      SanitizeGamutInputBT709(tonemapped_linear);
-  float gamut_compression_scale =
-      renodx::color::gamut::ComputeGamutCompressionScaleBT709AdaptiveD65(
-          sanitized_tonemapped_linear,
-          mid_gray_adjusted_lms,
-          1.f);
-  float3 tonemapped_linear_gamut_compressed =
-      renodx::color::gamut::GamutCompressBT709AdaptiveD65(
-          sanitized_tonemapped_linear,
-          mid_gray_adjusted_lms,
-          gamut_compression_scale);
-
-  float scale = ComputeReinhardSmoothClampScale(tonemapped_linear_gamut_compressed, mid_gray_adjusted, 1.f);
-  float3 tonemapped_linear_scaled = tonemapped_linear_gamut_compressed * scale;
-
-  // Luminance, floored as the grading divides by it
+  // Keep the LUT contribution during fades, even at low user strengths.
+  float lut_white_y = renodx::color::y::from::BT709(
+      renodx::color::srgb::DecodeSafe(saturate(VanillaLUTSample(1.f))));
+  float effective_lut_strength = max(saturate(CUSTOM_LUT_STRENGTH), 1.f - smoothstep(0.f, 0.5f, lut_white_y));
+  float3 mid_gray_lut_rgb = renodx::color::srgb::DecodeSafe(
+      VanillaLUTSample(renodx::color::srgb::Encode(mid_gray_adjusted)));
   float mid_gray_lut_adjusted = max(
-      renodx::color::y::from::BT709(renodx::color::srgb::DecodeSafe(VanillaLUTSample(renodx::color::srgb::Encode(mid_gray_adjusted)))),
+      lerp(mid_gray_adjusted, dot(mid_gray_lut_rgb, (1.f / 3.f).xxx), effective_lut_strength),
       0.0001f);
+  float3 display_mapped_bt709;
+  if (!is_vanilla) {
+    float3 peak_mapped = renodx::tonemap::prism::ApplyReinhardCInfinityShoulder(tonemapped_linear, calculated_peak.x, mid_gray_adjusted.xxx, 100.f);
+    float3 pre_scale = renodx::math::DivideSafe(peak_mapped, tonemapped_linear, 1.f.xxx);
 
-  float3 lut_input = renodx::color::srgb::EncodeSafe(tonemapped_linear_scaled);
-  float3 lut_output = ImprovedLUTSample(lut_input, mid_gray_adjusted);
-  lut_output = renodx::color::srgb::DecodeSafe(lut_output);
-  lut_output = renodx::math::SafeDivision(lut_output, scale, renodx::math::FLT_MAX);
-  lut_output = renodx::color::gamut::GamutDecompressBT709AdaptiveD65(
-      lut_output,
-      mid_gray_adjusted_lms,
-      gamut_compression_scale);
-  // lut_output = lerp(tonemapped_linear, lut_output, 0.f);
+    float3 sanitized_tonemapped_linear =
+        SanitizeGamutInputBT709(peak_mapped);
+    float gamut_compression_scale =
+        renodx::color::gamut::ComputeGamutCompressionScaleBT709AdaptiveD65(
+            sanitized_tonemapped_linear,
+            mid_gray_adjusted_lms,
+            1.f);
+    float3 tonemapped_linear_gamut_compressed =
+        renodx::color::gamut::GamutCompressBT709AdaptiveD65(
+            sanitized_tonemapped_linear,
+            mid_gray_adjusted_lms,
+            gamut_compression_scale);
 
-  float3 display_mapped_bt709 = lut_output;
-  if (RENODX_TONE_MAP_TYPE == 1) {
-    lut_output = renodx::tonemap::psycho::ApplyGrading(lut_output, calculated_peak, mid_gray_lut_adjusted, mid_gray_lut_adjusted);
-    float3 unmapped_bt2020 = renodx::color::bt2020::from::BT709(lut_output);
-    float3 mapped_bt2020 = renodx::tonemap::neutwo::PerChannel(unmapped_bt2020, calculated_peak);
-    display_mapped_bt709 = renodx::color::bt709::from::BT2020(mapped_bt2020);
-  } else if (RENODX_TONE_MAP_TYPE == 2) {
-    renodx::tonemap::psycho::config::Config psycho_config =
-        renodx::tonemap::psycho::config::BuildConfig();
-    psycho_config.peak_value = calculated_peak;
-    psycho_config.current_adaptive_state_bt709 = mid_gray_lut_adjusted;
-    psycho_config.current_background_state_bt709 = mid_gray_lut_adjusted;
-    psycho_config.white_curve_mode = 0;
-    psycho_config.grading_mode = 0;
-    psycho_config.hue_restore = 0;
+    float scale = (calculated_peak.x > 1.f)
+        ? ComputeCInfinityReinhardSmoothClampScale(tonemapped_linear_gamut_compressed, mid_gray_adjusted, 1.f, calculated_peak.x)
+        : 1.f;
+    float3 tonemapped_linear_scaled = tonemapped_linear_gamut_compressed * scale;
 
-    display_mapped_bt709 = renodx::tonemap::psycho::psychotm_customized(
-        lut_output,
-        psycho_config);
+    float3 lut_input = renodx::color::srgb::EncodeSafe(tonemapped_linear_scaled);
+    float3 lut_output = ImprovedLUTSample(lut_input, mid_gray_lut_rgb, mid_gray_adjusted, lut_white_y, is_hdr);
+    lut_output = renodx::math::SafeDivision(lut_output, scale, renodx::math::FLT_MAX);
+    lut_output = renodx::color::gamut::GamutDecompressBT709AdaptiveD65(
+        lut_output, mid_gray_adjusted_lms, gamut_compression_scale);
+    lut_output = renodx::math::DivideSafe(lut_output, pre_scale, renodx::math::FLT_MAX.xxx);
+    lut_output = lerp(tonemapped_linear, lut_output, effective_lut_strength);
+    const renodx::tonemap::prism::Config prism_config =
+        renodx::tonemap::prism::config::CreateResolved(
+            calculated_peak.x,
+            mid_gray_lut_adjusted,
+            mid_gray_lut_adjusted,
+            prism_inset,
+            prism_outset,
+            prism_inset_to_xyz,
+            1.5f,
+            renodx::tonemap::prism::CONTRAST_FUNCTION_POW,
+            RENODX_TONE_MAP_HIGHLIGHTS,
+            RENODX_TONE_MAP_SHADOWS,
+            RENODX_TONE_MAP_CONTRAST,
+            RENODX_TONE_MAP_SATURATION,
+            RENODX_TONE_MAP_HIGHLIGHT_SATURATION,
+            RENODX_TONE_MAP_BLOWOUT,
+            RENODX_TONE_MAP_FLARE,
+            RENODX_TONE_MAP_HIGHLIGHT_CONTRAST,
+            RENODX_TONE_MAP_SHADOW_CONTRAST,
+            100.f,
+            renodx::tonemap::prism::SHOULDER_CINFINITY_REINHARD,
+            (is_hdr && !use_bt709_prism) ? renodx::tonemap::prism::GAMUT_CLIP_P3
+                                                                           : renodx::tonemap::prism::GAMUT_CLIP_BT709);
+    display_mapped_bt709 = renodx::tonemap::prism::BT709(
+        lut_output * RENODX_TONE_MAP_EXPOSURE,
+        prism_config);
+  } else if (is_hdr) {
+    float3 tonemapped_srgb = renodx::color::srgb::EncodeSafe(max(0.f, tonemapped_linear));
+    float peak_srgb = max(renodx::math::Max(tonemapped_srgb), 1e-6f);
+    float vanilla_scale = select(
+        abs(1.f - peak_srgb) < 0.5249999761581421f,
+        (((5.809524059295654f - (peak_srgb * 1.9047620296478271f)) * peak_srgb) - 0.42976200580596924f) * 0.25f,
+        saturate(peak_srgb)) / peak_srgb;
+    float3 lut_output_linear = ImprovedLUTSample(tonemapped_srgb * vanilla_scale, mid_gray_lut_rgb, mid_gray_adjusted, lut_white_y, is_hdr);
+    float3 lut_output = renodx::color::srgb::DecodeSafe(renodx::color::srgb::EncodeSafe(lut_output_linear) / vanilla_scale);
+    display_mapped_bt709 = lerp(tonemapped_linear, lut_output, effective_lut_strength);
+  } else {
+    float3 lut_input = renodx::color::srgb::EncodeSafe(tonemapped_linear);
+    float3 lut_output = ImprovedLUTSample(lut_input, mid_gray_lut_rgb, mid_gray_adjusted, lut_white_y, is_hdr);
+    display_mapped_bt709 = lerp(tonemapped_linear, lut_output, effective_lut_strength);
   }
 
-  // TEST OUTPUT
-  // display_mapped_bt709 = untonemapped_linear;
-
-  display_mapped_bt709 = CustomPostProcessing(display_mapped_bt709, uv);
-
-  display_mapped_bt709 = ProcessGammaCorrection(display_mapped_bt709);
-
-  display_mapped_bt709 *= (RENODX_DIFFUSE_WHITE_NITS / RENODX_GRAPHICS_WHITE_NITS);
-
-#ifdef USE_LOW
-  float4 ui_color_gamma = t0.SampleLevel(s6, uv, 0.0f);
-#else
-  float4 ui_color_gamma = t1.SampleLevel(s6, uv, 0.0f);
-#endif
-  // Gamut conversion on linear values
-  float3 ui_color_linear = renodx::color::srgb::DecodeSafe(ui_color_gamma.xyz);
-  if (RENODX_GAMMA_CORRECTION_UI == 1) {
-    ui_color_linear = renodx::color::correct::GammaSafe(ui_color_linear);
+  if (!is_vanilla) {
+    display_mapped_bt709 = ColorTempAdjustment(display_mapped_bt709);
   }
-  ui_color_gamma.xyz = renodx::color::srgb::EncodeSafe(renodx::color::bt2020::from::BT709(ui_color_linear));
+  display_mapped_bt709 = CustomPostProcessing(display_mapped_bt709, screen_uv);
 
-  // apply Neutwo under UI
-  // float y_in = renodx::color::y::from::BT709(display_mapped_bt709);
-  // const float peak = 1.f;  // UI white
-  // float y_tonemapped = lerp(y_in, renodx::tonemap::Neutwo(y_in, peak), saturate(y_in));
+  float4 ui_color_gamma = UI_TEX.SampleLevel(s6, screen_uv, 0.f);
+  if (is_hdr) {
+    if (!is_vanilla) {
+      display_mapped_bt709 = ProcessGammaCorrection(display_mapped_bt709, false, 2.2f, prism_inset, prism_outset);
+      display_mapped_bt709 *= RENODX_DIFFUSE_WHITE_NITS / RENODX_GRAPHICS_WHITE_NITS;
+    }
+    display_mapped_bt709 = renodx::color::bt2020::from::BT709(display_mapped_bt709);
 
-  // float y_out = lerp(y_in, y_tonemapped, ui_color_gamma.a);
+    float3 ui_color_linear = renodx::color::srgb::DecodeSafe(ui_color_gamma.xyz);
+    if (!is_vanilla && RENODX_GAMMA_CORRECTION_UI == 1.f) {
+      ui_color_linear = renodx::color::correct::GammaSafe(ui_color_linear);
+    }
+    ui_color_gamma.xyz = renodx::color::srgb::EncodeSafe(renodx::color::bt2020::from::BT709(ui_color_linear));
+  }
 
-  // display_mapped_bt709 = renodx::color::correct::Luminance(display_mapped_bt709, y_in, y_out);
-
-  float3 scene_color_linear = max(0, renodx::color::bt2020::from::BT709(display_mapped_bt709));
-
-  float3 scene_color_gamma = renodx::color::srgb::EncodeSafe(scene_color_linear);
+  float3 scene_color_gamma = renodx::color::srgb::EncodeSafe(max(0.f, display_mapped_bt709));
 
   // UI sampling and blending
   float _937;
 #ifdef USE_LOW
-  _937 = ((((ui_blend1 + 0.5f) + cb_misc_704.x) * 0.008331298828125f) + 0.008331298828125f) * (frac(sin(dot(float2((cb_misc_576.w + uv.x), (cb_misc_576.w + uv.y)), float2(12.989800453186035f, 78.23300170898438f))) * 43758.546875f) + -0.5f);
+  _937 = ((((ui_blend1 + 0.5f) + cb_misc_704.x) * 0.008331298828125f) + 0.008331298828125f) * (frac(sin(dot(float2((cb_misc_576.w + screen_uv.x), (cb_misc_576.w + screen_uv.y)), float2(12.989800453186035f, 78.23300170898438f))) * 43758.546875f) + -0.5f);
 #else
-  _937 = (((((((ui_blend1 * 2.0f) + ui_blend2) * 0.5f) + 0.5f) + cb_misc_704.x) * 0.008331298828125f) + 0.008331298828125f) * (frac(sin(dot(float2((cb_misc_576.w + uv.x), (cb_misc_576.w + uv.y)), float2(12.989800453186035f, 78.23300170898438f))) * 43758.546875f) + -0.5f);
+  _937 = (((((((ui_blend1 * 2.0f) + dof_amount) * 0.5f) + 0.5f) + cb_misc_704.x) * 0.008331298828125f) + 0.008331298828125f) * (frac(sin(dot(float2((cb_misc_576.w + screen_uv.x), (cb_misc_576.w + screen_uv.y)), float2(12.989800453186035f, 78.23300170898438f))) * 43758.546875f) + -0.5f);
 #endif
-  // Some variants have no white-out fade
-#ifdef USE_NO_FADE
-  scene_color_gamma = renodx::math::SqrtSafe(scene_color_gamma);
-#else
-  scene_color_gamma = renodx::math::SqrtSafe(((cb_misc_272.w * (2.700000047683716f - scene_color_gamma)) + scene_color_gamma));
+#if HAS_FADE
+  const float fade_white = is_hdr
+      ? (is_vanilla ? 2.7f : renodx::color::srgb::EncodeSafe(RENODX_DIFFUSE_WHITE_NITS / RENODX_GRAPHICS_WHITE_NITS))
+      : 1.f;
+  scene_color_gamma = lerp(scene_color_gamma, fade_white, cb_misc_272.w);
 #endif
-  // scene_color_gamma = _937 + renodx::color::srgb::EncodeSafe(scene_color_gamma);
-
-  float3 composited_color_gamma = max(renodx::color::bt2020::from::BT709(6.103519990574569e-05f).x, (((scene_color_gamma * scene_color_gamma) * ui_color_gamma.a) + ui_color_gamma.xyz));
-
+  float3 composited_color_gamma = max(6.103519990574569e-05f,
+      max(scene_color_gamma, 0.f) * ui_color_gamma.a + ui_color_gamma.xyz);
   float3 composited_color_linear = renodx::color::srgb::DecodeSafe(composited_color_gamma);
 
-  composited_color_linear *= RENODX_GRAPHICS_WHITE_NITS;
+  if (!is_hdr) {
+    float3 color = saturate(composited_color_linear);
+    if (RENODX_OUTPUT_MODE == OUTPUT_MODE_SDR_IN_HDR) {
+      if (RENODX_SDR_OUTPUT_ENCODING != 0.f) {
+        color = renodx::color::correct::GammaSafe(color, false, RENODX_SDR_OUTPUT_ENCODING == 1.f ? 2.2f : 2.4f);
+      }
+      color = renodx::color::bt2020::from::BT709(color);
+      color *= RENODX_SDR_WHITE_NITS;
+      return float4(renodx::color::pq::EncodeSafe(color, 1.f) + _937 * (1.f / 1023.f / 0.0125f), 1.f);
+    }
+    if (RENODX_OUTPUT_MODE == OUTPUT_MODE_SDR_LINEAR) {
+      if (RENODX_SDR_OUTPUT_ENCODING != 0.f) {
+        color = renodx::color::correct::GammaSafe(color, true, RENODX_SDR_OUTPUT_ENCODING == 1.f ? 2.2f : 2.4f);
+      }
+      color = renodx::color::srgb::DecodeSafe(saturate(renodx::color::srgb::EncodeSafe(color) + _937));
+    } else if (RENODX_SDR_OUTPUT_ENCODING == 0.f) {
+      color = renodx::color::srgb::EncodeSafe(color);
+    } else {
+      color = renodx::color::gamma::EncodeSafe(color, RENODX_SDR_OUTPUT_ENCODING == 1.f ? 2.2f : 2.4f);
+    }
+    if (RENODX_OUTPUT_MODE == OUTPUT_MODE_SDR_DIRECT) {
+      color = saturate(color + _937);
+    }
+    return float4(color, 1.f);
+  }
+
+  composited_color_linear *= is_vanilla ? cb_misc_704.y : RENODX_GRAPHICS_WHITE_NITS;
   composited_color_linear = SanitizeGamutInputBT2020(composited_color_linear);
   composited_color_linear = renodx::color::gamut::GamutCompressBT2020(composited_color_linear);
 
-  if (CUSTOM_CLAMP_TYPE == 0) {
-    composited_color_linear = min(composited_color_linear, RENODX_PEAK_WHITE_NITS);
-  } else {
-    float max_channel = max(max(max(composited_color_linear.r, composited_color_linear.g), composited_color_linear.b), RENODX_PEAK_WHITE_NITS);
-    composited_color_linear *= renodx::math::DivideSafe(RENODX_PEAK_WHITE_NITS, max_channel, 1.f);  // Clamp UI or Videos
+  if (!is_vanilla) {
+    if (CUSTOM_CLAMP_TYPE == 0) {
+      composited_color_linear = min(composited_color_linear, RENODX_PEAK_WHITE_NITS);
+    } else {
+      float max_channel = max(max(max(composited_color_linear.r, composited_color_linear.g), composited_color_linear.b), RENODX_PEAK_WHITE_NITS);
+      composited_color_linear *= renodx::math::DivideSafe(RENODX_PEAK_WHITE_NITS, max_channel, 1.f);  // Clamp UI or Videos
+    }
   }
 
   // Game's 8-bit dither scaled to 10-bit PQ steps

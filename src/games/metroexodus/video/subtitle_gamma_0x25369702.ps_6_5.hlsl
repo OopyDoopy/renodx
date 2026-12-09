@@ -1,4 +1,4 @@
-#include "../shared.h"
+#include "../common.hlsl"
 
 Texture2D<min16float4> t0 : register(t0);
 
@@ -51,18 +51,13 @@ float4 main(
   _69 = saturate((_53 * 0.3125000298023224f) + -0.1250000149011612f);
   _76 = ((((_69 * _69) * (3.0f - (_69 * 2.0f))) - _55) * _22) + _55;
   _84 = ((((((((_59 * _59) * (3.0f - (_59 * 2.0f))) - _56) * _22) + _56) - _76) * dot(float3(TEXCOORD_1.z, TEXCOORD_1.y, TEXCOORD_1.x), float3(0.29899999499320984f, 0.5870000123977661f, 0.11400000005960464f))) + _76) * TEXCOORD_1.w;
+  if (CUSTOM_VIDEO != 0.f) {
+    return ProcessCustomVideoUI(float3(_76 * TEXCOORD_1.z, _76 * TEXCOORD_1.y, _76 * TEXCOORD_1.x), _84);
+  }
   _94 = exp2(log2((_76 * TEXCOORD_1.z) * _84) * 2.200000047683716f);
   _95 = exp2(log2((_76 * TEXCOORD_1.y) * _84) * 2.200000047683716f);
   _96 = exp2(log2((_76 * TEXCOORD_1.x) * _84) * 2.200000047683716f);
 
-  if (RENODX_TONE_MAP_TYPE != 0) {
-    float3 subtitles = float3(_94, _95, _96);
-    float3 subtitles_linear = renodx::color::srgb::DecodeSafe(subtitles);
-    subtitles_linear = saturate(subtitles_linear);
-    float3 pq_color = renodx::color::pq::Encode(renodx::color::bt2020::from::BT709(subtitles_linear), RENODX_GRAPHICS_WHITE_NITS);
-    SV_Target = float4(pq_color, saturate(_84));
-    return SV_Target;
-  }
 
   _118 = exp2(log2(abs(mad(0.04331360012292862f, _96, mad(0.3292819857597351f, _95, (_94 * 0.627403974533081f))) * 0.02500000037252903f)) * 0.1593017578125f);
   _119 = exp2(log2(abs(mad(0.011361200362443924f, _96, mad(0.9195399880409241f, _95, (_94 * 0.06909699738025665f))) * 0.02500000037252903f)) * 0.1593017578125f);

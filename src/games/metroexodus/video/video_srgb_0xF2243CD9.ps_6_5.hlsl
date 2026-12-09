@@ -1,4 +1,4 @@
-#include "../shared.h"
+#include "../common.hlsl"
 
 Texture2D<float4> t0 : register(t0);
 
@@ -16,6 +16,11 @@ float4 main(
   linear float TEXCOORD_2 : TEXCOORD2,
   linear float4 TEXCOORD_1 : TEXCOORD1
 ) : SV_Target {
+  if (CUSTOM_VIDEO != 0.f) {
+    bool in_bounds = (TEXCOORD.y <= 1.0f) && (TEXCOORD.x <= 1.0f) && (TEXCOORD.x >= 0.0f) && (TEXCOORD.y >= 0.0f);
+    float3 ycbcr = in_bounds ? float3(t0.Sample(s6, TEXCOORD.xy).x, t1.Sample(s6, TEXCOORD.xy).xy) : 0.f;
+    return ProcessCustomVideo(ycbcr, in_bounds, true);
+  }
   float4 SV_Target;
   float _33;
   float _34;
@@ -41,41 +46,15 @@ float4 main(
   if ((bool)(TEXCOORD.y <= 1.0f) && ((bool)((bool)(TEXCOORD.x <= 1.0f) && ((bool)((bool)(TEXCOORD.x >= 0.0f) && (bool)(TEXCOORD.y >= 0.0f)))))) {
     _17 = (((float4)(t0.Sample(s6, float2(TEXCOORD.x, TEXCOORD.y)))).x) + -0.0625f;
     _18 = t1.Sample(s6, float2(TEXCOORD.x, TEXCOORD.y));
-    if (CUSTOM_VIDEO == 0 || RENODX_TONE_MAP_TYPE == 0) {
-      _20 = _18.x + -0.5f;
-      _22 = _18.y + -0.5f;
-      _33 = min(1.0f, max(0.0f, dot(float3(1.164383053779602f, 0.0f, 1.5960270166397095f), float3(_17, _20, _22))));
-      _34 = min(1.0f, max(0.0f, dot(float3(1.164383053779602f, -0.39176198840141296f, -0.8129680156707764f), float3(_17, _20, _22))));
-      _35 = min(1.0f, max(0.0f, dot(float3(1.164383053779602f, 2.0172319412231445f, 0.0f), float3(_17, _20, _22))));
-    } else {
-      // YCbCrLimited removes the 16/255 offset itself
-      float3 video_color = saturate(renodx::color::bt709::from::YCbCrLimited(float3(_17 + 0.0625f, _18.x, _18.y)));
-      _33 = video_color.r;
-      _34 = video_color.g;
-      _35 = video_color.b;
-    }
+    _20 = _18.x + -0.5f;
+    _22 = _18.y + -0.5f;
+    _33 = min(1.0f, max(0.0f, dot(float3(1.164383053779602f, 0.0f, 1.5960270166397095f), float3(_17, _20, _22))));
+    _34 = min(1.0f, max(0.0f, dot(float3(1.164383053779602f, -0.39176198840141296f, -0.8129680156707764f), float3(_17, _20, _22))));
+    _35 = min(1.0f, max(0.0f, dot(float3(1.164383053779602f, 2.0172319412231445f, 0.0f), float3(_17, _20, _22))));
   } else {
     _33 = 0.0f;
     _34 = 0.0f;
     _35 = 0.0f;
-  }
-  if (CUSTOM_VIDEO != 0 && RENODX_TONE_MAP_TYPE != 0) {
-    float3 video_color = float3(_33, _34, _35);
-    float3 linear_video_color = renodx::color::srgb::DecodeSafe(video_color);
-    if (CUSTOM_VIDEO > 1) {
-      renodx::draw::Config config = renodx::draw::BuildConfig();
-      config.gamma_correction = 1.f;  // Handled manually
-      if (CUSTOM_VIDEO == 2) config.peak_white_nits = min(config.diffuse_white_nits * 2, config.peak_white_nits);
-      // Peak as a ratio to diffuse white
-      config.peak_white_nits = renodx::color::correct::Gamma(config.peak_white_nits / config.diffuse_white_nits, true) * config.diffuse_white_nits;
-      float3 gamma_video_color = renodx::color::gamma::EncodeSafe(linear_video_color, 2.4f);
-      float3 itm_gamma_video_color = renodx::draw::UpscaleVideoPass(gamma_video_color, config);
-      linear_video_color = renodx::color::gamma::DecodeSafe(itm_gamma_video_color, 2.4f);
-    }
-    linear_video_color = renodx::color::correct::GammaSafe(linear_video_color);
-    float3 pq_color = renodx::color::pq::Encode(renodx::color::bt2020::from::BT709(linear_video_color), RENODX_DIFFUSE_WHITE_NITS);
-    SV_Target = float4(pq_color, 1.0f);
-    return SV_Target;
   }
   _45 = frac(sin(dot(float2((TEXCOORD.x + TEXCOORD_2), (TEXCOORD.y + TEXCOORD_2)), float2(12.989800453186035f, 78.23300170898438f))) * 43758.546875f) + -0.5f;
   _46 = dot(float3(_45, _45, _45), float3(0.003332519670948386f, 0.003332519670948386f, 0.003332519670948386f));
