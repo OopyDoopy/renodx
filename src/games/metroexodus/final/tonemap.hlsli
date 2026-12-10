@@ -17,12 +17,12 @@ static const float3x3 CUSTOM_PRISM_OUTSET = {
   -0.052453185f, -0.169850960f, 1.222304163f
 };
 
-#define APPLY_METRO_SDR_TOE_ADJUSTED(T)                                                                                                              \
-  T MetroSDRToeAdjusted(T x) {                                                                                                                       \
-    T x_pos = max(x, 0.f);                                                                                                                           \
-    T num = (((8.468000411987305f * x_pos + 1.0f) * x_pos - 0.002956999931484461f) * x_pos + 0.00010040000051958486f) * x_pos;                       \
+#define APPLY_METRO_SDR_TOE_ADJUSTED(T)                                                                                                                              \
+  T MetroSDRToeAdjusted(T x) {                                                                                                                                       \
+    T x_pos = max(x, 0.f);                                                                                                                                           \
+    T num = (((8.468000411987305f * x_pos + 1.0f) * x_pos - 0.002956999931484461f) * x_pos + 0.00010040000051958486f) * x_pos;                                       \
     T den = (((8.360400199890137f * x_pos + 1.822700023651123f) * x_pos + 0.21889999508857727f) * x_pos - 0.0021170000545680523f) * x_pos + 0.00003673000173876062f; \
-    return saturate(num / den);                                                                                                                      \
+    return saturate(num / den);                                                                                                                                      \
   }
 
 APPLY_METRO_SDR_TOE_ADJUSTED(float)
@@ -40,14 +40,14 @@ APPLY_METRO_SDR_TOE_ADJUSTED_LINEAR(float3)
 
 #undef APPLY_METRO_SDR_TOE_ADJUSTED_LINEAR
 
-#define APPLY_METRO_SDR_TOE_ADJUSTED_LINEAR_EXTENDED(T) \
-  T MetroSDRToeAdjustedLinearExtended(T x) {            \
-    static const float x0 = 0.1225084847f;              \
-    static const float y0 = 0.1687209879f;              \
-    static const float m = 1.879975882f;                \
-    T ax = abs(x);                                      \
-    T y_curve = MetroSDRToeAdjustedLinear(ax);          \
-    T y_line = mad(ax - x0, m, y0);                     \
+#define APPLY_METRO_SDR_TOE_ADJUSTED_LINEAR_EXTENDED(T)   \
+  T MetroSDRToeAdjustedLinearExtended(T x) {              \
+    static const float x0 = 0.1225084847f;                \
+    static const float y0 = 0.1687209879f;                \
+    static const float m = 1.879975882f;                  \
+    T ax = abs(x);                                        \
+    T y_curve = MetroSDRToeAdjustedLinear(ax);            \
+    T y_line = mad(ax - x0, m, y0);                       \
     return sign(x) * lerp(y_curve, y_line, step(x0, ax)); \
   }
 
@@ -146,7 +146,7 @@ float3 ImprovedLUTSample(float3 color, float3 mid_gray_lut_linear, float mid_gra
       float3 lut_work = use_gamma ? renodx::color::gamma::DecodeSafe(lut_srgb, gamma) : lut_linear;
       float3 lut_black_srgb = saturate(VanillaLUTSample(0.f));
       float3 lut_black_work = use_gamma ? renodx::color::gamma::DecodeSafe(lut_black_srgb, gamma)
-                                       : renodx::color::srgb::DecodeSafe(lut_black_srgb);
+                                        : renodx::color::srgb::DecodeSafe(lut_black_srgb);
       float3 lut_mid_work = max(mid_gray_lut_linear, 0.f);
       if (use_gamma) {
         lut_mid_work = renodx::color::correct::GammaSafe(lut_mid_work, false, gamma);
@@ -215,13 +215,13 @@ float4 ProcessFinalPixel(half3 scene_color, float2 scene_uv, float2 screen_uv, f
   static const float3 mid_gray_adjusted_lms = renodx::color::lms::from::BT709(mid_gray_adjusted);
 
   float3 calculated_peak = is_hdr
-      ? ProcessGammaCorrection(RENODX_PEAK_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS, true, 2.2f, prism_inset, prism_outset)
-      : 1.f;
+                               ? ProcessGammaCorrection(RENODX_PEAK_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS, true, 2.2f, prism_inset, prism_outset)
+                               : 1.f;
 
   float3 tonemapped_linear = is_vanilla
-      ? (is_hdr ? renodx::color::srgb::DecodeSafe(max(0.f, VanillaHDRTonemap(untonemapped_linear)))
-                : MetroSDRToeAdjustedLinear(untonemapped_linear))
-      : untonemapped_linear;
+                                 ? (is_hdr ? renodx::color::srgb::DecodeSafe(max(0.f, VanillaHDRTonemap(untonemapped_linear)))
+                                           : MetroSDRToeAdjustedLinear(untonemapped_linear))
+                                 : untonemapped_linear;
   if (!is_vanilla && use_bt709_prism) {
     tonemapped_linear = MetroSDRToeAdjustedLinearExtended(untonemapped_linear);
   } else if (!is_vanilla) {
@@ -273,8 +273,8 @@ float4 ProcessFinalPixel(half3 scene_color, float2 scene_uv, float2 screen_uv, f
             gamut_compression_scale);
 
     float scale = (calculated_peak.x > 1.f)
-        ? ComputeCInfinityReinhardSmoothClampScale(tonemapped_linear_gamut_compressed, mid_gray_adjusted, 1.f, calculated_peak.x)
-        : 1.f;
+                      ? ComputeCInfinityReinhardSmoothClampScale(tonemapped_linear_gamut_compressed, mid_gray_adjusted, 1.f, calculated_peak.x)
+                      : 1.f;
     float3 tonemapped_linear_scaled = tonemapped_linear_gamut_compressed * scale;
 
     float3 lut_input = renodx::color::srgb::EncodeSafe(tonemapped_linear_scaled);
@@ -306,7 +306,7 @@ float4 ProcessFinalPixel(half3 scene_color, float2 scene_uv, float2 screen_uv, f
             100.f,
             renodx::tonemap::prism::SHOULDER_CINFINITY_REINHARD,
             (is_hdr && !use_bt709_prism) ? renodx::tonemap::prism::GAMUT_CLIP_P3
-                                                                           : renodx::tonemap::prism::GAMUT_CLIP_BT709);
+                                         : renodx::tonemap::prism::GAMUT_CLIP_BT709);
     display_mapped_bt709 = renodx::tonemap::prism::BT709(
         lut_output * RENODX_TONE_MAP_EXPOSURE,
         prism_config);
@@ -314,9 +314,10 @@ float4 ProcessFinalPixel(half3 scene_color, float2 scene_uv, float2 screen_uv, f
     float3 tonemapped_srgb = renodx::color::srgb::EncodeSafe(max(0.f, tonemapped_linear));
     float peak_srgb = max(renodx::math::Max(tonemapped_srgb), 1e-6f);
     float vanilla_scale = select(
-        abs(1.f - peak_srgb) < 0.5249999761581421f,
-        (((5.809524059295654f - (peak_srgb * 1.9047620296478271f)) * peak_srgb) - 0.42976200580596924f) * 0.25f,
-        saturate(peak_srgb)) / peak_srgb;
+                              abs(1.f - peak_srgb) < 0.5249999761581421f,
+                              (((5.809524059295654f - (peak_srgb * 1.9047620296478271f)) * peak_srgb) - 0.42976200580596924f) * 0.25f,
+                              saturate(peak_srgb))
+                          / peak_srgb;
     float3 lut_output_linear = ImprovedLUTSample(tonemapped_srgb * vanilla_scale, mid_gray_lut_rgb, mid_gray_adjusted, lut_white_y, is_hdr);
     float3 lut_output = renodx::color::srgb::DecodeSafe(renodx::color::srgb::EncodeSafe(lut_output_linear) / vanilla_scale);
     display_mapped_bt709 = lerp(tonemapped_linear, lut_output, effective_lut_strength);
@@ -357,12 +358,12 @@ float4 ProcessFinalPixel(half3 scene_color, float2 scene_uv, float2 screen_uv, f
 #endif
 #if HAS_FADE
   const float fade_white = is_hdr
-      ? (is_vanilla ? 2.7f : renodx::color::srgb::EncodeSafe(RENODX_DIFFUSE_WHITE_NITS / RENODX_GRAPHICS_WHITE_NITS))
-      : 1.f;
+                               ? (is_vanilla ? 2.7f : renodx::color::srgb::EncodeSafe(RENODX_DIFFUSE_WHITE_NITS / RENODX_GRAPHICS_WHITE_NITS))
+                               : 1.f;
   scene_color_gamma = lerp(scene_color_gamma, fade_white, cb_misc_272.w);
 #endif
   float3 composited_color_gamma = max(6.103519990574569e-05f,
-      max(scene_color_gamma, 0.f) * ui_color_gamma.a + ui_color_gamma.xyz);
+                                      max(scene_color_gamma, 0.f) * ui_color_gamma.a + ui_color_gamma.xyz);
   float3 composited_color_linear = renodx::color::srgb::DecodeSafe(composited_color_gamma);
 
   if (!is_hdr) {
