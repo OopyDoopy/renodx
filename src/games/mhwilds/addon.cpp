@@ -137,7 +137,11 @@ renodx::mods::shader::CustomShaders custom_shaders = {
 
     // Post Process Latest
     TypicalExposureShaderEntry(0xAEEBE9F6),
+    TypicalExposureShaderEntry(0x377432D2),
     TypicalExposureShaderEntry(0x2FAA3FEA),
+    TypicalExposureShaderEntry(0x97AF34B6),
+    TypicalExposureShaderEntry(0xEEB1F2A0),
+    TypicalExposureShaderEntry(0x1D561E23),
     TypicalExposureShaderEntry(0x767D0361),
     TypicalExposureShaderEntry(0x0D6C8B3D),
     TypicalExposureShaderEntry(0x9C118676),
@@ -153,6 +157,7 @@ renodx::mods::shader::CustomShaders custom_shaders = {
     // RareExposureShaderEntry(0x4905680A),
     RareExposureShaderEntry(0xE40162EC),
     RareExposureShaderEntry(0xCA92B46C),
+    RareExposureShaderEntry(0x18AF8A1A),
 
     // Sharpness
     CustomShaderEntry(0x7C1469E8),
