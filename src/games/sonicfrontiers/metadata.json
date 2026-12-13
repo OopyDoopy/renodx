@@ -1,0 +1,10 @@
+{
+  "$schema": "https://cdn.jsdelivr.net/gh/clshortfuse/renodx/renodx-metadata-schema.json",
+  "id": "sonicfrontiers",
+  "title": "Sonic Frontiers",
+  "status": "experimental",
+  "compatibility": "in-progress",
+  "deploy": {
+    "steam_appid": 1237320
+  }
+}
