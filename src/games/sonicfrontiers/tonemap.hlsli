@@ -151,7 +151,6 @@ float4 main(float4 position : SV_Position, float3 uv_exposure : TEXCOORD0) : SV_
   float3 exposed = max(0.f, hdr.rgb) * uv_exposure.z;
   const bool upgraded = RENODX_TONE_MAP_TYPE != 0.f;
   const bool vanilla_plus = upgraded && CUSTOM_TONE_MAP_MODE == 1.f;
-  float shoulder_pivot = -1.f;
   const bool output_hdr = RENODX_SWAP_CHAIN_OUTPUT_PRESET != 0.f;
   renodx::tonemap::prism::Config config = renodx::tonemap::prism::config::CreateResolved(
       output_hdr ? RENODX_PEAK_WHITE_NITS / RENODX_DIFFUSE_WHITE_NITS : 1.f,
@@ -214,9 +213,7 @@ float4 main(float4 position : SV_Position, float3 uv_exposure : TEXCOORD0) : SV_
     float4 toe = exp2(log2(min(x / p.z, 1.f)) * shape) * p.z;
     float4 mid = p.z + p.y * (x - p.z);
     mapped = toe_weight * toe + (1.f - toe_weight) * mid;
-    // Extend the midtone line. Prism sees the knee's output value, not its
-    // scene coordinate. Keep the grading anchor at mapped midgray.
-    if (vanilla_plus) shoulder_pivot = p.z + (p.x - p.z) * p.w;
+    // Vanilla+ continues the midtone line until the post-grading shoulder.
     if (!upgraded) {
       float span = (p.x - p.z) * p.w / p.y;
       float shoulder_start = p.z + span;
@@ -347,7 +344,23 @@ float4 main(float4 position : SV_Position, float3 uv_exposure : TEXCOORD0) : SV_
   }
 #endif
   if (upgraded) {
-    color = IntermediateScaling(renodx::tonemap::prism::BT709(color, config, shoulder_pivot));
+    if (vanilla_plus && mode == 3) {
+      // Vanilla+ uses identity formation matrices and clip-only gamut handling.
+      // Grade around mapped midgray, but start the shoulder at Uchimura's output knee.
+      float highlight_rolloff = renodx::tonemap::prism::ComputePrismYHighlightRolloff(color, config);
+      color = renodx::tonemap::prism::ApplyGradingOnly(color, config);
+      float knee = p.z + (p.x - p.z) * p.w;
+      color = renodx::tonemap::prism::ApplyAnchoredCInfinityShoulder(
+          color, config.tone_map_peak, knee.xxx, config.cinfinite_rolloff_compression_strength, config.tone_map_white_clip);
+      color = renodx::tonemap::prism::ApplyChromaGrading(color, highlight_rolloff, config);
+      color = renodx::tonemap::prism::BT709ToCompressionTarget(color, config.gamut_compression_mode);
+      color = renodx::tonemap::prism::CompressionTargetToBT709(
+          clamp(color, 0.f, max(config.tone_map_peak, 1e-6f)), config.gamut_compression_mode);
+      color = renodx::math::ZeroNaN(color);
+    } else {
+      color = renodx::tonemap::prism::BT709(color, config);
+    }
+    color = IntermediateScaling(color);
   }
   [branch]
   if (CUSTOM_SHOW_TONE_MAP_MODE != 0.f && all(position.xy >= 16.f) && all(position.xy < float2(448.f, 56.f))) {

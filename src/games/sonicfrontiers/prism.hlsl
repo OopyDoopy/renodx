@@ -1,3 +1,24 @@
+// Copyright (c) 2026 OopyDoopy
+// SPDX-License-Identifier: MIT
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
 #ifndef RENODX_MOD_PRISM_HLSL_
 #define RENODX_MOD_PRISM_HLSL_
 
@@ -63,6 +84,20 @@ float3 BT709ToCompressionTarget(float3 color, int mode);
   0.166907707f, 0.931377814f, -0.098285521f, \
   -0.161373328f, -0.074164267f, 1.324595363f)
 
+// Prism Low Integration primaries: BT.709, D65, with the authored inset and inverse.
+#define PRISM_LOW_INTEGRATION_INSET float3x3( \
+  0.867543565f, 0.121725161f, 0.010731281f, \
+  0.036333326f, 0.900352695f, 0.063313977f, \
+  0.017961372f, 0.064719802f, 0.917318811f)
+#define PRISM_LOW_INTEGRATION_OUTSET float3x3( \
+  1.159292753f, -0.156534887f, -0.002757875f, \
+  -0.045411797f, 1.122345615f, -0.076933818f, \
+  -0.019495344f, -0.076120105f, 1.095615466f)
+#define PRISM_LOW_INTEGRATION_INSET_TO_XYZ float3x3( \
+  0.458324583f, 0.323041452f, 0.169089893f, \
+  0.212626350f, 0.763885721f, 0.023487929f, \
+  -0.001533722f, 0.058397184f, 1.032194306f)
+
 struct Config {
   // Display and tonal reference values.
   float tone_map_peak;
@@ -94,6 +129,7 @@ struct Config {
   int gamut_compression_mode;
   float tone_map_white_clip;
   int shoulder_mode;
+  bool gamut_expansion_guard;
 };
 
 namespace config {
@@ -119,8 +155,9 @@ Config CreateResolved(
     float shadow_softness = 1.f,
     float tone_map_white_clip = 100.f,
     int shoulder_mode = SHOULDER_CINFINITY_REINHARD,
-    // Compress to BT.709 for SDR or Display P3 for HDR (default).
-    int gamut_compression_mode = GAMUT_COMPRESSION_P3) {
+    // Clip to BT.709 for SDR or Display P3 for HDR (default).
+    int gamut_compression_mode = GAMUT_CLIP_P3,
+    bool gamut_expansion_guard = true) {
   const Config config = {
       tone_map_peak,
       anchor_in,
@@ -141,7 +178,8 @@ Config CreateResolved(
       shadow_softness,
       gamut_compression_mode,
       tone_map_white_clip,
-      shoulder_mode
+      shoulder_mode,
+      gamut_expansion_guard
   };
   return config;
 }
@@ -504,8 +542,10 @@ float3 CompressOutputGamut(float3 color, Config config) {
 }
 
 // Apply only tonal grading; chroma grading requires the shoulder result.
+// Smoothly dampens per-channel tonal expansion toward luminance scaling
+// (f(Y)/Y) in formation space when approaching the target gamut floor.
 float3 ApplyGradingOnly(float3 color, Config config) {
-  color = ApplyAnchoredTonalGrading(
+  const float3 graded_rgb = ApplyAnchoredTonalGrading(
       color,
       config.anchor_in,
       config.anchor_out,
@@ -516,20 +556,50 @@ float3 ApplyGradingOnly(float3 color, Config config) {
       config.highlight_intensity,
       config.shadow_brightness,
       config.contrast_function);
+  if (!config.gamut_expansion_guard) return graded_rgb;
 
-  return color;
+  const float y = XYZY(color, config);
+  if (y <= 1e-9f) return graded_rgb;
+
+  const float y_graded = ApplyAnchoredTonalGrading(
+      y.xxx,
+      config.anchor_in,
+      config.anchor_out,
+      config.contrast,
+      config.deep_shadow,
+      config.highlight_definition,
+      config.shadow_softness,
+      config.highlight_intensity,
+      config.shadow_brightness,
+      config.contrast_function).x;
+  const float3 graded_lum = color * (y_graded / y);
+  const float3 origin = BT709ToCompressionTarget(
+      mul(config.outset_matrix, graded_lum), config.gamut_compression_mode);
+  const float3 delta = BT709ToCompressionTarget(
+      mul(config.outset_matrix, graded_rgb - graded_lum), config.gamut_compression_mode);
+
+  float demand = 0.f;
+  [unroll] for (int i = 0; i < 3; ++i) {
+    if (delta[i] < 0.f) {
+      if (origin[i] <= 0.f) return graded_lum;
+      demand = max(demand, -delta[i] / origin[i]);
+    }
+  }
+  if (demand <= 0.f) return graded_rgb;
+
+  const float alpha = GamutSmoothUnitLimit(demand) / demand;
+  return lerp(graded_lum, graded_rgb, alpha);
 }
 
 // Tonal grading, shoulder, then chroma, all in the formation basis.
-float3 ApplyWithShoulder(float3 color, Config config, float shoulder_pivot = -1.f) {
+float3 ApplyWithShoulder(float3 color, Config config) {
   const float highlight_rolloff = ComputePrismYHighlightRolloff(color, config);
   color = ApplyGradingOnly(color, config);
   if (config.shoulder_mode == SHOULDER_CINFINITY_REINHARD) {
     color = ApplyReinhardCInfinityShoulder(color, config.tone_map_peak, config.anchor_out,
       config.tone_map_white_clip);
   } else {
-    float3 pivot = shoulder_pivot >= 0.f ? shoulder_pivot.xxx : config.anchor_out;
-    color = ApplyAnchoredCInfinityShoulder(color, config.tone_map_peak, pivot,
+    color = ApplyAnchoredCInfinityShoulder(color, config.tone_map_peak, config.anchor_out,
         config.cinfinite_rolloff_compression_strength, config.tone_map_white_clip);
   }
 
@@ -548,10 +618,10 @@ float3 Apply(float3 color, Config config) {
 //
 // outset_matrix is the inverse of inset_matrix.
 //
-// Output gamut compression defaults to Display P3; the return value is linear BT.709.
-float3 BT709(float3 bt709, Config config, float shoulder_pivot = -1.f) {
+// Output gamut handling defaults to Display P3 clip; the return value is linear BT.709.
+float3 BT709(float3 bt709, Config config) {
   float3 color = mul(config.inset_matrix, bt709);
-  color = ApplyWithShoulder(color, config, shoulder_pivot);
+  color = ApplyWithShoulder(color, config);
   if (!IsGamutClipMode(config.gamut_compression_mode)) {
     color = CompressOutputGamut(color, config);
   }
