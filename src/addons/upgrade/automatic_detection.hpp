@@ -8,9 +8,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <optional>
-#include <ranges>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace renodx::addons::upgrade::automatic_detection {
@@ -54,12 +52,6 @@ struct LearnedCandidate {
   bool operator==(const LearnedCandidate&) const = default;
 };
 
-struct LearnedCandidateHash {
-  [[nodiscard]] size_t operator()(const LearnedCandidate& candidate) const {
-    return static_cast<size_t>(candidate.shader_hash);
-  }
-};
-
 class Detector {
  public:
   void Reset() {
@@ -70,7 +62,7 @@ class Detector {
   }
 
   void ResetLearned() {
-    learned_candidates.clear();
+    learned_candidate.reset();
     pending_candidate.reset();
     pending_candidate_frame_count = 0u;
   }
@@ -97,22 +89,16 @@ class Detector {
   }
 
   [[nodiscard]] bool IsLearned(uint32_t shader_hash) const {
-    return learned_candidates.contains({
-        .shader_hash = shader_hash,
-    });
+    return learned_candidate && learned_candidate->shader_hash == shader_hash;
   }
 
   [[nodiscard]] bool HasLearnedCandidate() const {
-    return !learned_candidates.empty();
+    return learned_candidate.has_value();
   }
 
   [[nodiscard]] std::vector<LearnedCandidate> GetLearnedCandidates() const {
-    std::vector<LearnedCandidate> candidates;
-    candidates.reserve(learned_candidates.size());
-    for (const auto& candidate : learned_candidates) {
-      candidates.push_back(candidate);
-    }
-    return candidates;
+    if (!learned_candidate) return {};
+    return {*learned_candidate};
   }
 
   [[nodiscard]] const std::optional<Promotion>& GetLastPromotion() const {
@@ -132,17 +118,14 @@ class Detector {
       return std::nullopt;
     }
 
-    std::ranges::stable_sort(
-        frame_writers,
-        [](const SwapchainWriter& left, const SwapchainWriter& right) {
-          return left.submission_order < right.submission_order;
-        });
+    if (!std::ranges::is_sorted(frame_writers, {}, &SwapchainWriter::submission_order)) {
+      std::ranges::stable_sort(frame_writers, {}, &SwapchainWriter::submission_order);
+    }
 
     const auto matches_target = [target_resource](const SwapchainWriter& writer) {
       return target_resource == 0u || writer.target_resource == target_resource;
     };
-    std::unordered_map<uint32_t, ShaderSourceClassification> shader_classifications;
-    shader_classifications.reserve(frame_writers.size());
+    shader_classifications.clear();
     for (const auto& writer : frame_writers) {
       if (!matches_target(writer)) continue;
 
@@ -183,7 +166,7 @@ class Detector {
           });
     }
     if (writer_iterator == frame_writers.end()) {
-      last_frame_writers = frame_writers;
+      last_frame_writers.swap(frame_writers);
       ClearFrame();
       pending_candidate.reset();
       pending_candidate_frame_count = 0u;
@@ -210,7 +193,7 @@ class Detector {
         learned_shader_ran,
         2u);
     last_promotion = promotion;
-    last_frame_writers = frame_writers;
+    last_frame_writers.swap(frame_writers);
     ClearFrame();
     return promotion;
   }
@@ -224,8 +207,8 @@ class Detector {
     const LearnedCandidate candidate = {
         .shader_hash = shader_hash,
     };
-    if (!learned_candidates.empty()) {
-      if (learned_candidates.contains(candidate)) {
+    if (learned_candidate) {
+      if (*learned_candidate == candidate) {
         pending_candidate.reset();
         pending_candidate_frame_count = 0u;
         return;
@@ -240,15 +223,15 @@ class Detector {
         if (++pending_candidate_frame_count < replacement_confirmation_frames) return;
       }
     }
-    learned_candidates.clear();
-    learned_candidates.insert(candidate);
+    learned_candidate = candidate;
     pending_candidate.reset();
     pending_candidate_frame_count = 0u;
   }
 
   std::vector<SwapchainWriter> frame_writers;
   std::vector<SwapchainWriter> last_frame_writers;
-  std::unordered_set<LearnedCandidate, LearnedCandidateHash> learned_candidates;
+  std::unordered_map<uint32_t, ShaderSourceClassification> shader_classifications;
+  std::optional<LearnedCandidate> learned_candidate;
   std::optional<Promotion> last_promotion;
   std::optional<LearnedCandidate> pending_candidate;
   uint32_t pending_candidate_frame_count = 0u;

@@ -1,0 +1,1 @@
+#include "swap_chain_proxy_pixel_shader.ps_5_x.hlsl"

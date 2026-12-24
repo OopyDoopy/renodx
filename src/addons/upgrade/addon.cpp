@@ -11,10 +11,14 @@
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <exception>
 #include <format>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -22,8 +26,11 @@
 #include <utility>
 #include <vector>
 
+#include <d3d9.h>
+#include <d3d10_1.h>
 #include <d3d11.h>
 #include <d3d12.h>
+#include <wrl/client.h>
 #include <deps/imgui/imgui.h>
 #include <gtl/phmap.hpp>
 #include <include/reshade.hpp>
@@ -38,6 +45,7 @@
 #include "../../utils/data.hpp"
 #include "../../utils/descriptor.hpp"
 #include "../../utils/device_proxy.hpp"
+#include "../../utils/device_upgrade.hpp"
 #include "../../utils/pipeline_layout.hpp"
 #include "../../utils/resource.hpp"
 #include "../../utils/settings.hpp"
@@ -74,11 +82,11 @@ constexpr std::array UPGRADE_TARGETS = {
 };
 
 renodx::utils::settings::Settings settings = {};
-Setting* device_proxy_setting = nullptr;
+bool upgrade_output = false;
 bool effect_insertion_enabled = false;
 float fps_limiter_enabled = 0.f;
 float fps_limit_value = 60.f;
-reshade::api::swapchain* tracked_swapchain = nullptr;
+std::atomic<float> display_refresh_rate = 0.f;
 bool initialized = false;
 
 constexpr const char* CONFIG_SECTION = "renodx-upgrade";
@@ -203,47 +211,74 @@ struct __declspec(uuid("ae845c75-7314-47b4-832c-b8ab6059772b")) EffectInsertionD
         std::vector<renodx::addons::upgrade::utils::reflection::SrvBinding> srvs;
     };
 
-    std::mutex mutex;
+    std::shared_mutex mutex;
     std::recursive_mutex effect_runtime_mutex;
-    bool effect_runtime_present_lock_held = false;
+    bool present_in_progress = false;
     std::vector<uint32_t> occurrences;
-    uint64_t rule_revision = 0u;
+    std::atomic_uint64_t rule_revision = 0u;
     bool rendered = false;
     std::unordered_set<reshade::api::effect_runtime*> final_effect_runtimes_pending;
     renodx::addons::upgrade::automatic_detection::Detector automatic_detector;
     AutomaticOutputMode automatic_output_mode = AutomaticOutputMode::undecided;
     bool automatic_final_target_active = false;
+    std::atomic_uint64_t final_target_mask = 0u;
     uint32_t automatic_true_output_shader_hash = 0u;
     uint64_t automatic_true_output_resource = 0u;
     std::vector<uint64_t> automatic_final_target_resources;
     std::vector<uint64_t> automatic_current_final_target_resources;
     renodx::addons::upgrade::automatic_detection::Detector automatic_final_target_detector;
     std::vector<renodx::addons::upgrade::automatic_detection::SwapchainCopy> automatic_swapchain_copies;
-    EffectInsertionRule render_rule = {};
-    std::vector<reshade::api::resource_view> swapchain_rtvs;
+    std::atomic_bool insertion_failed = false;
+        struct OutputView {
+            reshade::api::swapchain* owner;
+            reshade::api::resource_view view;
+        };
+        std::unordered_map<uint64_t, OutputView> swapchain_rtvs;
+        std::unordered_set<reshade::api::effect_runtime*> runtimes;
     bool capture_requested = false;
     bool capturing = false;
     bool working_capture_truncated = false;
     bool captured_frame_truncated = false;
     uint32_t capture_draw_index = 0u;
     std::vector<EffectInsertionDraw> working_draws;
-    std::vector<EffectInsertionDraw> captured_draws;
+    std::shared_ptr<const std::vector<EffectInsertionDraw>> captured_draws;
     std::unordered_map<EffectInsertionDrawKey, uint32_t, EffectInsertionDrawKeyHash> capture_occurrences;
     std::unordered_map<uint64_t, EffectInsertionPreviewSRV> preview_srvs;
+    std::shared_mutex reflected_shader_bindings_mutex;
+    // Published bindings are immutable and live until device destruction.
     std::unordered_map<uint32_t, ReflectedShaderBindings> reflected_shader_bindings;
 };
 
 struct __declspec(uuid("627784c3-9367-48da-ad83-cbefa3fc14fa")) EffectInsertionCommandListData {
-    std::mutex mutex;
+        struct DeferredDraw {
+            EffectInsertionRule rule;
+            reshade::api::resource_view view;
+            reshade::api::resource resource;
+            uint64_t revision;
+        };
+    mutable std::shared_mutex mutex;
+        std::optional<DeferredDraw> deferred;
+    std::atomic_bool has_automatic_records{false};
     uint64_t automatic_revision = 0u;
     std::vector<renodx::addons::upgrade::automatic_detection::SwapchainWriter> automatic_writers;
     std::vector<renodx::addons::upgrade::automatic_detection::SwapchainWriter> automatic_final_target_writers;
     std::vector<renodx::addons::upgrade::automatic_detection::SwapchainCopy> automatic_swapchain_copies;
     reshade::api::pipeline_layout graphics_pipeline_layout = {0u};
     std::vector<reshade::api::descriptor_table> graphics_descriptor_tables;
+        std::vector<uint64_t> first_writer_sources;
+
+        void ResetWriters(uint64_t revision) {
+            automatic_revision = revision;
+            automatic_writers.clear();
+            automatic_final_target_writers.clear();
+            automatic_swapchain_copies.clear();
+            first_writer_sources.clear();
+            has_automatic_records.store(false, std::memory_order_release);
+        }
 };
 
 EffectInsertionMode active_effect_insertion_mode = EffectInsertionMode::automatic;
+std::atomic<uint32_t> active_effect_insertion_mode_atomic{static_cast<uint32_t>(EffectInsertionMode::automatic)};
 EffectInsertionMode saved_effect_insertion_mode = EffectInsertionMode::automatic;
 AutomaticEffectInsertionSourceSize active_automatic_effect_insertion_source_size =
     AutomaticEffectInsertionSourceSize::swapchain;
@@ -259,8 +294,11 @@ std::array<char, 11u> effect_insertion_shader_hash_text = {};
 bool effect_insertion_config_dirty = false;
 bool manual_effect_insertion_rules_dirty = false;
 thread_local bool is_rendering_inserted_effects = false;
+// command_action replays and invokes the post callback synchronously on the recording thread.
+thread_local EffectInsertionRule pending_rule;
+thread_local uint64_t pending_rule_revision = 0u;
 std::atomic<reshade::api::device*> effect_insertion_capture_device = nullptr;
-std::mutex active_effect_insertion_rule_mutex;
+std::shared_mutex active_effect_insertion_rule_mutex;
 std::atomic_uint64_t active_effect_insertion_rule_revision = 1u;
 std::atomic_uint32_t automatic_submission_counter = 0u;
 uint32_t selected_effect_insertion_shader_hash = 0u;
@@ -588,6 +626,9 @@ void SaveEffectInsertionRules(const std::vector<EffectInsertionRule>& rules) {
                 rule.height);
     }
     reshade::set_config_value(nullptr, CONFIG_SECTION, "EffectInsertRules", serialized.c_str());
+    if (rules.empty()) {
+        reshade::set_config_value(nullptr, CONFIG_SECTION, "EffectInsertEnabled", false);
+    }
 }
 
 [[nodiscard]] bool IsEffectInsertionSupportedCommandList(reshade::api::command_list* cmd_list) {
@@ -609,6 +650,8 @@ void SaveEffectInsertionRules(const std::vector<EffectInsertionRule>& rules) {
             return native_command_list != nullptr
                    && native_command_list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT;
         }
+        case reshade::api::device_api::d3d9:
+        case reshade::api::device_api::d3d10:
         case reshade::api::device_api::vulkan:
             return true;
         default:
@@ -621,7 +664,8 @@ void SaveEffectInsertionRules(const std::vector<EffectInsertionRule>& rules) {
 
     const auto* device = cmd_list->get_device();
     if (device == nullptr) return false;
-    if (device->get_api() != reshade::api::device_api::d3d12) {
+    if (device->get_api() != reshade::api::device_api::d3d12
+        && device->get_api() != reshade::api::device_api::vulkan) {
         return true;
     }
 
@@ -671,105 +715,6 @@ void SaveEffectInsertionRules(const std::vector<EffectInsertionRule>& rules) {
     return renodx::utils::resource::GetResourceFromView(device, view);
 }
 
-[[nodiscard]] renodx::addons::upgrade::automatic_detection::ShaderSourceClassification GetMatchingPixelShaderResourcesD3D11(
-        reshade::api::command_list* cmd_list,
-        uint32_t shader_hash,
-        uint32_t width,
-        uint32_t height,
-        AutomaticEffectInsertionSourceSize source_size,
-        std::vector<reshade::api::resource>* matching_resources_out = nullptr) {
-    (void)shader_hash;
-    std::vector<reshade::api::resource> local_matching;
-    bool found_texture_2d = false;
-    auto* native_context = reinterpret_cast<ID3D11DeviceContext*>(
-            static_cast<uintptr_t>(cmd_list->get_native()));  // NOLINT(performance-no-int-to-ptr)
-    if (native_context == nullptr) {
-        if (matching_resources_out != nullptr) *matching_resources_out = {};
-        return renodx::addons::upgrade::automatic_detection::ShaderSourceClassification::NO_TEXTURE2D;
-    }
-
-    std::array<ID3D11ShaderResourceView*, 10u> views = {};
-    native_context->PSGetShaderResources(0u, static_cast<uint32_t>(views.size()), views.data());
-    auto* device = cmd_list->get_device();
-    for (auto* native_view : views) {
-        if (native_view == nullptr) continue;
-        const auto view = reshade::api::resource_view{reinterpret_cast<uintptr_t>(native_view)};
-        const auto resource = GetLogicalResourceFromView(device, view);
-        if (resource.handle == 0u) continue;
-        const auto desc = renodx::utils::resource::GetResourceDesc(device, resource);
-        if (desc.type == reshade::api::resource_type::texture_2d) {
-            found_texture_2d = true;
-        }
-        if (MatchesAutomaticEffectInsertionSourceSize(desc, width, height, source_size)
-                && std::ranges::find(local_matching, resource) == local_matching.end()) {
-            local_matching.push_back(resource);
-        }
-    }
-    for (auto* native_view : views) {
-        if (native_view != nullptr) native_view->Release();
-    }
-
-    renodx::addons::upgrade::automatic_detection::ShaderSourceClassification classification;
-    if (!local_matching.empty()) {
-        classification = renodx::addons::upgrade::automatic_detection::ShaderSourceClassification::MATCHING;
-    } else if (found_texture_2d) {
-        classification = renodx::addons::upgrade::automatic_detection::ShaderSourceClassification::OTHER;
-    } else {
-        classification = renodx::addons::upgrade::automatic_detection::ShaderSourceClassification::NO_TEXTURE2D;
-    }
-
-    if (matching_resources_out != nullptr) {
-        matching_resources_out->clear();
-        matching_resources_out->insert(
-            matching_resources_out->end(),
-            local_matching.begin(),
-            local_matching.end());
-    }
-    return classification;
-}
-
-[[nodiscard]] bool IsAutomaticEffectInsertionSourceResourceView(
-        reshade::api::device* device,
-        reshade::api::resource_view view,
-        uint32_t swapchain_width,
-        uint32_t swapchain_height,
-        AutomaticEffectInsertionSourceSize source_size) {
-    if (view.handle == 0u) return false;
-    if (device->get_api() == reshade::api::device_api::d3d12) {
-        reshade::api::resource resource = {0u};
-        if (!renodx::utils::resource::GetLiveResourceViewInfo(
-                    view,
-                    [&resource](const renodx::utils::resource::ResourceViewInfo& info) {
-                        resource = info.original_resource;
-                    })
-                || resource.handle == 0u) {
-            return false;
-        }
-
-        bool matches = false;
-        renodx::utils::resource::GetLiveResourceInfo(
-                resource,
-            [&matches, swapchain_width, swapchain_height, source_size](
-                const renodx::utils::resource::ResourceInfo& info) {
-                matches = MatchesAutomaticEffectInsertionSourceSize(
-                    info.desc,
-                    swapchain_width,
-                    swapchain_height,
-                    source_size);
-                });
-        return matches;
-    }
-
-    const auto resource = renodx::utils::resource::GetResourceFromView(device, view);
-    if (resource.handle == 0u) return false;
-    const auto desc = renodx::utils::resource::GetResourceDesc(device, resource);
-        return MatchesAutomaticEffectInsertionSourceSize(
-            desc,
-            swapchain_width,
-            swapchain_height,
-            source_size);
-}
-
 [[nodiscard]] renodx::addons::upgrade::automatic_detection::ShaderSourceClassification HasReflectedMatchingPixelShaderResource(
         reshade::api::command_list* cmd_list,
         uint32_t shader_hash,
@@ -777,35 +722,23 @@ void SaveEffectInsertionRules(const std::vector<EffectInsertionRule>& rules) {
         uint32_t height,
         AutomaticEffectInsertionSourceSize source_size,
         std::vector<reshade::api::resource>* matching_resources_out = nullptr) {
-    auto* command_state = renodx::utils::state::GetCurrentState(cmd_list);
-    if (command_state == nullptr) {
-        if (matching_resources_out != nullptr) *matching_resources_out = {};
-        return renodx::addons::upgrade::automatic_detection::ShaderSourceClassification::NO_TEXTURE2D;
+    using Classification = automatic_detection::ShaderSourceClassification;
+    if (matching_resources_out != nullptr) {
+      matching_resources_out->clear();
     }
-
-    reshade::api::pipeline pipeline = {0u};
-    if (const auto* shader_state = renodx::utils::shader::GetCurrentState(cmd_list);
-            shader_state != nullptr) {
-        pipeline = shader_state->stage_states[renodx::utils::shader::PIXEL_INDEX].pipeline;
+    const auto* local_state = renodx::utils::data::Get<EffectInsertionCommandListData>(cmd_list);
+    if (local_state == nullptr) return Classification::NO_TEXTURE2D;
+    std::array<reshade::api::descriptor_table, 256u> bound_tables;
+    size_t table_count = 0u;
+    reshade::api::pipeline_layout pipeline_layout = {};
+    {
+        const std::shared_lock lock(local_state->mutex);
+        table_count = local_state->graphics_descriptor_tables.size();
+        if (table_count == 0u) return Classification::NO_TEXTURE2D;
+        std::ranges::copy(local_state->graphics_descriptor_tables, bound_tables.begin());
+        pipeline_layout = local_state->graphics_pipeline_layout;
     }
-    for (const auto& [stages, candidate] : command_state->pipelines) {
-        if (pipeline.handle != 0u) break;
-        if ((static_cast<uint32_t>(stages)
-                & static_cast<uint32_t>(reshade::api::pipeline_stage::pixel_shader)) != 0u) {
-            pipeline = candidate;
-            break;
-        }
-    }
-    if (pipeline.handle == 0u) {
-        reshade::log::message(
-            reshade::log::level::warning,
-            std::format(
-                "RenoDX Upgrade (reflections): shader 0x{:08X}: no bound pixel pipeline was found.",
-                shader_hash)
-                .c_str());
-        if (matching_resources_out != nullptr) *matching_resources_out = {};
-        return renodx::addons::upgrade::automatic_detection::ShaderSourceClassification::NO_TEXTURE2D;
-    }
+    const auto tables = std::span(bound_tables).first(table_count);
 
     auto* device = cmd_list->get_device();
     auto* insertion_data = renodx::utils::data::Get<EffectInsertionDeviceData>(device);
@@ -816,9 +749,18 @@ void SaveEffectInsertionRules(const std::vector<EffectInsertionRule>& rules) {
         if (matching_resources_out != nullptr) *matching_resources_out = {};
         return renodx::addons::upgrade::automatic_detection::ShaderSourceClassification::NO_TEXTURE2D;
     }
-    auto& reflected = insertion_data->reflected_shader_bindings[shader_hash];
-    if (!reflected.scanned) {
-        reflected.scanned = true;
+    const EffectInsertionDeviceData::ReflectedShaderBindings* reflected = nullptr;
+    {
+        const std::shared_lock lock(insertion_data->reflected_shader_bindings_mutex);
+        const auto found = insertion_data->reflected_shader_bindings.find(shader_hash);
+        if (found != insertion_data->reflected_shader_bindings.end() && found->second.scanned) {
+            reflected = &found->second;
+        }
+    }
+    if (reflected == nullptr) {
+        EffectInsertionDeviceData::ReflectedShaderBindings scanned = {.scanned = true};
+        const auto pipeline = renodx::utils::state::GetBoundShaderPipeline(cmd_list, reshade::api::pipeline_stage::pixel_shader);
+        if (pipeline.handle == 0u) return Classification::NO_TEXTURE2D;
         try {
             auto shader_data = renodx::utils::shader::GetShaderData(pipeline, shader_hash);
             if (!shader_data.has_value()) {
@@ -831,30 +773,22 @@ void SaveEffectInsertionRules(const std::vector<EffectInsertionRule>& rules) {
                         .c_str());
             } else {
                 if (device->get_api() == reshade::api::device_api::vulkan) {
-                    reflected.srvs = renodx::addons::upgrade::utils::reflection::ParseSpirvSrvBindings(
+                    scanned.srvs = renodx::addons::upgrade::utils::reflection::ParseSpirvSrvBindings(
                         shader_data.value());
                 } else {
                     const auto version = renodx::utils::shader::compiler::directx::DecodeShaderVersion(
                         shader_data.value());
                     if (version.GetMajor() >= 6u) {
-                        reflected.srvs = renodx::addons::upgrade::utils::reflection::ParseDxilSrvBindings(
+                        scanned.srvs = renodx::addons::upgrade::utils::reflection::ParseDxilSrvBindings(
                             renodx::utils::shader::compiler::directx::DisassembleShader(shader_data.value()));
                     } else if (version.GetMajor() >= 4u) {
-                        reflected.srvs = renodx::addons::upgrade::utils::reflection::ParseDxbcSrvBindings(
+                        scanned.srvs = renodx::addons::upgrade::utils::reflection::ParseDxbcSrvBindings(
                             renodx::utils::shader::compiler::directx::DisassembleShader(shader_data.value()));
                     }
                 }
-                reshade::log::message(
-                    reshade::log::level::info,
-                    std::format(
-                        "RenoDX Upgrade (reflections): shader 0x{:08X}, pipeline 0x{:X}: {} reflected sampled-image binding(s).",
-                        shader_hash,
-                        pipeline.handle,
-                        reflected.srvs.size())
-                        .c_str());
             }
         } catch (const std::exception& exception) {
-            reflected.srvs.clear();
+            scanned.srvs.clear();
             reshade::log::message(
                 reshade::log::level::error,
                 std::format(
@@ -864,149 +798,99 @@ void SaveEffectInsertionRules(const std::vector<EffectInsertionRule>& rules) {
                     exception.what())
                     .c_str());
         }
+        const std::unique_lock lock(insertion_data->reflected_shader_bindings_mutex);
+        auto& cached = insertion_data->reflected_shader_bindings[shader_hash];
+        if (!cached.scanned) {
+            cached = std::move(scanned);
+        }
+        reflected = &cached;
     }
-    if (reflected.srvs.empty()) {
-        if (matching_resources_out != nullptr) *matching_resources_out = {};
-        return renodx::addons::upgrade::automatic_detection::ShaderSourceClassification::NO_TEXTURE2D;
-    }
+    if (reflected->srvs.empty()) return Classification::NO_TEXTURE2D;
 
     auto* descriptor_data = renodx::utils::data::Get<renodx::utils::descriptor::DeviceData>(device);
-    if (descriptor_data == nullptr) {
-        if (matching_resources_out != nullptr) *matching_resources_out = {};
-        return renodx::addons::upgrade::automatic_detection::ShaderSourceClassification::NO_TEXTURE2D;
-    }
+    if (descriptor_data == nullptr) return Classification::NO_TEXTURE2D;
 
-    const bool is_vulkan = device->get_api() == reshade::api::device_api::vulkan;
-    const auto* local_state = is_vulkan
-                                  ? renodx::utils::data::Get<EffectInsertionCommandListData>(cmd_list)
-                                  : nullptr;
-    const auto& descriptor_tables = local_state != nullptr
-                                        ? local_state->graphics_descriptor_tables
-                                        : command_state->graphics_descriptor_tables;
-    if (descriptor_tables.empty()) {
-        if (matching_resources_out != nullptr) *matching_resources_out = {};
-        return renodx::addons::upgrade::automatic_detection::ShaderSourceClassification::NO_TEXTURE2D;
-    }
-
-    std::vector<reshade::api::resource> local_matching;
-    bool found_texture_2d = false;
-
-    uint32_t table_index = UINT32_MAX;
-    if (is_vulkan) {
-        for (const auto& srv : reflected.srvs) {
-            if (srv.space < descriptor_tables.size()
-                    && descriptor_tables[srv.space].handle != 0u) {
-                table_index = srv.space;
-                break;
-            }
+    struct HeapBinding {
+        reshade::api::descriptor_heap heap = {};
+        uint32_t offset = 0u;
+    };
+    std::vector<HeapBinding> bindings;
+    bindings.reserve(reflected->srvs.size());
+    const auto resolve_binding = [&](size_t index, uint32_t binding) {
+        if (index >= tables.size() || tables[index].handle == 0u) return;
+        auto& resolved = bindings.emplace_back();
+        device->get_descriptor_heap_offset(tables[index], binding, 0u, &resolved.heap, &resolved.offset);
+    };
+    if (device->get_api() == reshade::api::device_api::vulkan) {
+        for (const auto& srv : reflected->srvs) {
+            resolve_binding(srv.space, srv.slot);
         }
     } else {
-        const auto table_iterator = std::ranges::find_if(
-            descriptor_tables,
-            [](const reshade::api::descriptor_table table) {
-                return table.handle != 0u;
-            });
-        if (table_iterator != descriptor_tables.end()) {
-            table_index = static_cast<uint32_t>(
-                std::distance(descriptor_tables.begin(), table_iterator));
-        }
-    }
-    if (table_index == UINT32_MAX) {
-        if (matching_resources_out != nullptr) *matching_resources_out = {};
-        return renodx::addons::upgrade::automatic_detection::ShaderSourceClassification::NO_TEXTURE2D;
-    }
-
-    const auto descriptor_table = descriptor_tables[table_index];
-    // Resource dimensions are only used to classify this shader during discovery.
-    for (const auto& srv : reflected.srvs) {
-        if (is_vulkan && srv.space != table_index) continue;
-
-            // Look up the resource at this SRV slot in the bound descriptor table.
-            reshade::api::descriptor_heap heap = {0u};
-            uint32_t base_offset = 0u;
-            device->get_descriptor_heap_offset(
-                descriptor_table,
-                srv.slot,
-                0u,
-                &heap,
-                &base_offset);
-
-            reshade::api::resource_view resource_view = {0u};
-            {
-                const std::shared_lock lock(descriptor_data->mutex);
-                const auto heap_pair = descriptor_data->heaps.find(heap.handle);
-                if (heap_pair != descriptor_data->heaps.end()
-                        && base_offset < heap_pair->second.size()) {
-                    const auto& descriptor = heap_pair->second[base_offset];
-                    if (descriptor.HasResourceView()) {
-                        resource_view = descriptor.resource_view;
+        renodx::utils::pipeline_layout::GetPipelineLayoutData(pipeline_layout, [&](const auto* layout) {
+            for (const auto& srv : reflected->srvs) {
+                for (size_t i = 0; i < tables.size() && i < layout->params.size(); ++i) {
+                    if (tables[i].handle == 0u) continue;
+                    const auto match = [&](const auto& table) {
+                        for (uint32_t j = 0; j < table.count; ++j) {
+                            const auto& range = table.ranges[j];
+                            if (range.type != reshade::api::descriptor_type::shader_resource_view
+                                    || (range.visibility & reshade::api::shader_stage::pixel) == 0
+                                    || range.dx_register_space != srv.space || srv.slot < range.dx_register_index) continue;
+                            const uint32_t offset = srv.slot - range.dx_register_index;
+                            if (offset >= range.count || offset > UINT32_MAX - range.binding) continue;
+                            resolve_binding(i, range.binding + offset);
+                            return true;
+                        }
+                        return false;
+                    };
+                    const auto& param = layout->params[i];
+                    using Type = reshade::api::pipeline_layout_param_type;
+                    if (param.type == Type::descriptor_table) {
+                        if (match(param.descriptor_table)) break;
+#if RESHADE_API_VERSION >= 20
+                    } else if (param.type == Type::descriptor_table_with_flags) {
+                        if (match(param.descriptor_table_with_flags)) break;
+#else
+                    } else if (param.type == Type::descriptor_table_with_static_samplers) {
+                        if (match(param.descriptor_table_with_static_samplers)) break;
+#endif
                     }
                 }
             }
-
-            if (resource_view.handle == 0u) continue;
-
-            const auto resource = GetLogicalResourceFromView(device, resource_view);
-            reshade::api::resource_desc resource_desc = {};
-            if (resource.handle != 0u) {
-                resource_desc = renodx::utils::resource::GetResourceDesc(device, resource);
-            }
-
-            const bool matches = IsAutomaticEffectInsertionSourceResourceView(
-                device, resource_view, width, height, source_size);
-
-            reshade::log::message(
-                reshade::log::level::debug,
-                std::format(
-                    "RenoDX Upgrade (reflections): shader 0x{:08X}, binding {}, set/space {} -> table 0x{:X}, heap 0x{:X}[{}], view 0x{:X}, resource 0x{:X}, type {}, format {}, size {}x{}, target {}x{}, match {}.",
-                    shader_hash,
-                    srv.slot,
-                    srv.space,
-                    descriptor_table.handle,
-                    heap.handle,
-                    base_offset,
-                    resource_view.handle,
-                    resource.handle,
-                    static_cast<uint32_t>(resource_desc.type),
-                    static_cast<uint32_t>(
-                        resource_desc.type == reshade::api::resource_type::texture_2d
-                            ? resource_desc.texture.format
-                            : reshade::api::format::unknown),
-                    resource_desc.type == reshade::api::resource_type::texture_2d
-                        ? resource_desc.texture.width
-                        : 0u,
-                    resource_desc.type == reshade::api::resource_type::texture_2d
-                        ? resource_desc.texture.height
-                        : 0u,
-                    width,
-                    height,
-                    matches ? "yes" : "no")
-                    .c_str());
-
-            if (resource.handle != 0u) {
-                if (resource_desc.type == reshade::api::resource_type::texture_2d) {
-                    found_texture_2d = true;
-                }
-            }
-            if (matches) {
-                if (std::ranges::find(local_matching, resource) == local_matching.end()) {
-                    local_matching.push_back(resource);
-                }
-            }
+        });
     }
 
-    // Determine classification: MATCHING > OTHER > NO_TEXTURE2D
-    renodx::addons::upgrade::automatic_detection::ShaderSourceClassification classification;
-    if (!local_matching.empty()) {
-        classification = renodx::addons::upgrade::automatic_detection::ShaderSourceClassification::MATCHING;
-    } else if (found_texture_2d) {
-        classification = renodx::addons::upgrade::automatic_detection::ShaderSourceClassification::OTHER;
-    } else {
-        classification = renodx::addons::upgrade::automatic_detection::ShaderSourceClassification::NO_TEXTURE2D;
+    std::vector<reshade::api::resource_view> views;
+    views.reserve(bindings.size());
+    {
+        const std::shared_lock lock(descriptor_data->mutex);
+        for (const auto& [heap, offset] : bindings) {
+            const auto found = descriptor_data->heaps.find(heap.handle);
+            if (found == descriptor_data->heaps.end() || offset >= found->second.size()) continue;
+            const auto& descriptor = found->second[offset];
+            if (descriptor.HasResourceView() && descriptor.resource_view.handle != 0u) {
+                views.push_back(descriptor.resource_view);
+            }
+        }
     }
 
-    if (matching_resources_out != nullptr) {
-        *matching_resources_out = std::move(local_matching);
+    auto classification = Classification::NO_TEXTURE2D;
+    for (const auto resource_view : views) {
+        reshade::api::resource resource = {};
+        renodx::utils::resource::GetLiveResourceViewInfo(resource_view, [&](const auto& info) { resource = info.original_resource; });
+        if (resource.handle == 0u) continue;
+        reshade::api::resource_desc desc = {};
+        renodx::utils::resource::GetLiveResourceInfo(resource, [&](const auto& info) { desc = info.desc; });
+        if (desc.type != reshade::api::resource_type::texture_2d) continue;
+        if (MatchesAutomaticEffectInsertionSourceSize(desc, width, height, source_size)) {
+          classification = Classification::MATCHING;
+          if (matching_resources_out == nullptr) break;
+          if (std::ranges::find(*matching_resources_out, resource) == matching_resources_out->end()) {
+            matching_resources_out->push_back(resource);
+          }
+        } else if (classification != Classification::MATCHING) {
+          classification = Classification::OTHER;
+        }
     }
     return classification;
 }
@@ -1018,18 +902,66 @@ void SaveEffectInsertionRules(const std::vector<EffectInsertionRule>& rules) {
         uint32_t height,
         AutomaticEffectInsertionSourceSize source_size,
         std::vector<reshade::api::resource>* matching_resources_out = nullptr) {
-    if (cmd_list->get_device()->get_api() == reshade::api::device_api::d3d11) {
-        return GetMatchingPixelShaderResourcesD3D11(
-            cmd_list, shader_hash, width, height, source_size, matching_resources_out);
+    using Api = reshade::api::device_api;
+    using Classification = automatic_detection::ShaderSourceClassification;
+    auto* device = cmd_list->get_device();
+    const auto api = device->get_api();
+    if (api == Api::d3d12 || api == Api::vulkan) {
+        return HasReflectedMatchingPixelShaderResource(cmd_list, shader_hash, width, height, source_size, matching_resources_out);
     }
 
-    return HasReflectedMatchingPixelShaderResource(
-        cmd_list,
-        shader_hash,
-        width,
-        height,
-        source_size,
-        matching_resources_out);
+    if (matching_resources_out != nullptr) {
+        matching_resources_out->clear();
+    }
+    auto classification = Classification::NO_TEXTURE2D;
+    const auto inspect = [&](reshade::api::resource resource) {
+        if (resource.handle == 0u) return;
+        const auto desc = renodx::utils::resource::GetResourceDesc(device, resource);
+        if (desc.type != reshade::api::resource_type::texture_2d) return;
+        if (MatchesAutomaticEffectInsertionSourceSize(desc, width, height, source_size)) {
+            classification = Classification::MATCHING;
+            if (matching_resources_out != nullptr && std::ranges::find(*matching_resources_out, resource) == matching_resources_out->end()) {
+                matching_resources_out->push_back(resource);
+            }
+        } else if (classification != Classification::MATCHING) {
+            classification = Classification::OTHER;
+        }
+    };
+    const auto inspect_views = [&]<typename View, size_t SlotCount>(auto* context) {
+        if (context == nullptr) return;
+        std::array<View*, SlotCount> views = {};
+        context->PSGetShaderResources(0, static_cast<UINT>(views.size()), views.data());
+        std::array<Microsoft::WRL::ComPtr<View>, SlotCount> owned;
+        for (size_t i = 0; i < views.size(); ++i) {
+            owned[i].Attach(views[i]);
+        }
+        for (auto* view : views) {
+            if (view == nullptr) continue;
+            inspect(GetLogicalResourceFromView(device, {reinterpret_cast<uintptr_t>(view)}));
+            if (matching_resources_out == nullptr && classification == Classification::MATCHING) break;
+        }
+    };
+    switch (api) {
+        case Api::d3d9: {
+            auto* native = reinterpret_cast<IDirect3DDevice9*>(device->get_native());
+            if (native == nullptr) break;
+            for (DWORD slot = 0; slot < 16; ++slot) {
+                Microsoft::WRL::ComPtr<IDirect3DBaseTexture9> texture;
+                if (FAILED(native->GetTexture(slot, &texture)) || texture.Get() == nullptr || texture->GetType() != D3DRTYPE_TEXTURE) continue;
+                inspect({reinterpret_cast<uintptr_t>(texture.Get())});
+                if (matching_resources_out == nullptr && classification == Classification::MATCHING) break;
+            }
+            break;
+        }
+        case Api::d3d10:
+            inspect_views.operator()<ID3D10ShaderResourceView, D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT>(reinterpret_cast<ID3D10Device*>(device->get_native()));
+            break;
+        case Api::d3d11:
+            inspect_views.operator()<ID3D11ShaderResourceView, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT>(reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()));
+            break;
+        default: break;
+    }
+    return classification;
 }
 
 [[nodiscard]] bool FindSwapchainEffectInsertionRule(
@@ -1091,6 +1023,11 @@ void SaveEffectInsertionRules(const std::vector<EffectInsertionRule>& rules) {
     return false;
 }
 
+[[nodiscard]] bool IsInsertionTarget(const reshade::api::resource_desc& desc) {
+    return (desc.type == reshade::api::resource_type::texture_2d || desc.type == reshade::api::resource_type::surface)
+                 && desc.texture.samples == 1u && desc.texture.width != 0u && desc.texture.height != 0u;
+}
+
 [[nodiscard]] bool ResolveEffectRenderTarget(
         reshade::api::command_list* cmd_list,
     const EffectInsertionRule& rule,
@@ -1113,8 +1050,7 @@ void SaveEffectInsertionRules(const std::vector<EffectInsertionRule>& rules) {
     const auto resource = renodx::utils::resource::GetResourceFromView(device, render_target);
     if (resource.handle == 0u) return false;
     const auto resource_desc = renodx::utils::resource::GetResourceDesc(device, resource);
-    if (resource_desc.type != reshade::api::resource_type::texture_2d
-            || resource_desc.texture.samples != 1u
+    if (!IsInsertionTarget(resource_desc)
             || (rule.match_format && resource_desc.texture.format != rule.format)
             || (rule.match_dimensions
                 && (resource_desc.texture.width != rule.width
@@ -1122,6 +1058,7 @@ void SaveEffectInsertionRules(const std::vector<EffectInsertionRule>& rules) {
         return false;
     }
 
+    const auto original_view = render_target;
     renodx::utils::resource::GetResourceViewInfo(
             render_target,
             [&render_target](const renodx::utils::resource::ResourceViewInfo& info) {
@@ -1130,11 +1067,11 @@ void SaveEffectInsertionRules(const std::vector<EffectInsertionRule>& rules) {
                 }
             });
 
+    if (render_target == original_view) return true;
     const auto effect_resource = renodx::utils::resource::GetResourceFromView(device, render_target);
     if (effect_resource.handle == 0u) return false;
     const auto effect_resource_desc = renodx::utils::resource::GetResourceDesc(device, effect_resource);
-    return effect_resource_desc.type == reshade::api::resource_type::texture_2d
-                 && effect_resource_desc.texture.samples == 1u;
+    return IsInsertionTarget(effect_resource_desc);
 }
 
 [[nodiscard]] std::string GetEffectTechniqueName(
@@ -1172,54 +1109,79 @@ void SaveEffectInsertionRules(const std::vector<EffectInsertionRule>& rules) {
            && available.technique_name.starts_with(configured.technique_name);
 }
 
+// Observe only this add-on's calls. Leave fatal faults to the host crash handler.
+int ReportRenderFault(const EXCEPTION_POINTERS* fault, const char* stage, uint32_t shader_hash) {
+    const auto* record = fault->ExceptionRecord;
+    if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || record->ExceptionCode == EXCEPTION_IN_PAGE_ERROR
+            || record->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION) {
+        char message[256];
+        std::snprintf(message, sizeof(message), "RenoDX Upgrade: %s shader=0x%08X exception=0x%08lX address=%p thread=%lu",
+                                    stage, shader_hash, record->ExceptionCode, record->ExceptionAddress, GetCurrentThreadId());
+        OutputDebugStringA(message);
+        reshade::log::message(reshade::log::level::error, message);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+template <typename Callback>
+void ObserveRenderFaults(const char* stage, uint32_t shader_hash, const Callback& callback) {
+    __try {
+        callback();
+    } __except (ReportRenderFault(GetExceptionInformation(), stage, shader_hash)) {
+        // Unreachable: the filter always continues the exception search.
+    }
+}
+
+// A collision only causes an extra exact check. Resource handles are often aligned.
+constexpr uint64_t TargetBit(uint64_t handle) {
+    return uint64_t{1} << ((handle * 0x9E3779B97F4A7C15ull) >> 58u);
+}
+
 struct EffectInsertionCallback {
     template <typename Context>
     static void RenderTechniques(Context& context, const void* post_data) {
         auto* insertion_data = static_cast<EffectInsertionDeviceData*>(const_cast<void*>(post_data));
         if (insertion_data == nullptr) return;
-        const std::lock_guard runtime_lock(insertion_data->effect_runtime_mutex);
+        reshade::api::resource_view target = {};
+        const auto revision = pending_rule_revision;
+        if (ResolveEffectRenderTarget(context.cmd_list, pending_rule, target)
+                && Render(context.cmd_list, insertion_data, pending_rule, target, revision)) return;
+        const std::lock_guard lock(insertion_data->mutex);
+        if (insertion_data->rule_revision == revision) {
+            insertion_data->rendered = false;
+        }
+    }
 
-        EffectInsertionRule rule = {};
+    static bool Render(reshade::api::command_list* cmd_list, EffectInsertionDeviceData* insertion_data,
+                       EffectInsertionRule rule, reshade::api::resource_view render_target, uint64_t revision) {
+        const std::unique_lock runtime_lock(insertion_data->effect_runtime_mutex, std::try_to_lock);
+        if (!runtime_lock || insertion_data->present_in_progress || insertion_data->insertion_failed
+                || insertion_data->rule_revision != revision) return false;
+
         std::vector<EffectInsertionTechnique> techniques;
         {
-            const std::lock_guard lock(insertion_data->mutex);
-            rule = insertion_data->render_rule;
-        }
-        {
-            const std::lock_guard lock(active_effect_insertion_rule_mutex);
+            const std::shared_lock lock(active_effect_insertion_rule_mutex);
+            if (active_effect_insertion_rule_revision.load(std::memory_order_relaxed) != revision) return false;
             techniques = active_effect_insertion_techniques;
         }
-        if (techniques.empty()) return;
-        if (!IsEffectInsertionOutsideRenderPass(context.cmd_list)) return;
-
-        reshade::api::resource_view render_target = {0u};
-        if (!ResolveEffectRenderTarget(context.cmd_list, rule, render_target)) return;
-
-        std::optional<renodx::utils::state::CommandListState> previous_state;
-        if (context.cmd_list->get_device()->get_api() == reshade::api::device_api::d3d12) {
-            const auto* current_state = renodx::utils::state::GetCurrentState(context.cmd_list);
-            if (current_state == nullptr) return;
-            previous_state = *current_state;
-            // ReShade copies the supplied target before its first pass. A D3D12
-            // target still bound by the game cannot be transitioned safely for
-            // that copy, even when no explicit render pass is active.
-            context.cmd_list->bind_render_targets_and_depth_stencil(0u, nullptr, {0u});
-        }
-
-        auto* device_data = renodx::utils::data::Get<renodx::utils::swapchain::DeviceData>(
-                context.cmd_list->get_device());
-        if (device_data == nullptr) return;
+        if (techniques.empty()) return false;
+        if (!IsEffectInsertionOutsideRenderPass(cmd_list)) return false;
 
         struct EffectRenderingScope {
             EffectRenderingScope() { is_rendering_inserted_effects = true; }
             ~EffectRenderingScope() { is_rendering_inserted_effects = false; }
         } effect_rendering_scope;
 
-        const std::shared_lock lock(device_data->mutex);
-        bool rendered_technique = false;
-        std::vector<reshade::api::effect_runtime*> rendered_runtimes;
-        for (auto* runtime : device_data->effect_runtimes) {
+        bool rendered = false;
+                try {
+                    for (auto* runtime : insertion_data->runtimes) {
             if (runtime == nullptr) continue;
+                        const auto index = runtime->get_current_back_buffer_index();
+                        if (index >= runtime->get_back_buffer_count()) continue;
+                        const auto buffer = runtime->get_back_buffer(index);
+                        if (!insertion_data->swapchain_rtvs.contains(buffer.handle)) continue;
+                        if (insertion_data->runtimes.size() > 1u
+                                && GetLogicalResourceFromView(runtime->get_device(), render_target) != buffer) continue;
             struct TechniqueState {
                 reshade::api::effect_technique handle = {0u};
                 bool enabled = false;
@@ -1252,69 +1214,107 @@ struct EffectInsertionCallback {
                     [](const TechniqueState& state) { return state.selected; });
             if (!has_selected_technique) continue;
 
-            for (const auto& state : technique_states) {
-                if (state.enabled != state.selected) {
-                    runtime->set_technique_state(state.handle, state.selected);
-                }
-            }
-            runtime->render_effects(context.cmd_list, render_target, render_target);
-            for (const auto& state : technique_states) {
-                if (state.enabled != state.selected) {
-                    runtime->set_technique_state(state.handle, state.enabled);
-                }
-            }
-            rendered_technique = true;
-            rendered_runtimes.push_back(runtime);
+                        const auto snapshot = renodx::utils::state::GetSnapshot(cmd_list);
+                        if (!snapshot) return rendered;
+                        struct Restore {
+                            const renodx::utils::state::CommandListSnapshot& snapshot;
+                            reshade::api::effect_runtime* runtime;
+                            const std::vector<TechniqueState>& states;
+                            ~Restore() {
+                                for (const auto& state : states) {
+                                    if (state.enabled != state.selected) {
+                                        runtime->set_technique_state(state.handle, state.enabled);
+                                    }
+                                }
+                                snapshot.Apply();
+                            }
+                        } restore{.snapshot = *snapshot, .runtime = runtime, .states = technique_states};
+                        ObserveRenderFaults("insertion", rule.shader_hash, [&] {
+                            for (const auto& state : technique_states) {
+                                if (state.enabled != state.selected) {
+                                    runtime->set_technique_state(state.handle, state.selected);
+                                }
+                            }
+                            // ReShade transitions the target for its initial copy.
+                            if (runtime->get_device()->get_api() == reshade::api::device_api::d3d12) {
+                                cmd_list->bind_render_targets_and_depth_stencil(0u, nullptr, {0u});
+                            }
+                            runtime->render_effects(cmd_list, render_target, render_target);
+                        });
+                        rendered = true;
+                        insertion_data->final_effect_runtimes_pending.insert(runtime);
+                    }
+                } catch (const std::exception& error) {
+                    insertion_data->insertion_failed = true;
+                    reshade::log::message(reshade::log::level::error,
+                            std::format("RenoDX Upgrade: disabled insertion on api={:#x}, shader=0x{:08X}, RTV {}: {}",
+                                                    static_cast<uint32_t>(cmd_list->get_device()->get_api()), rule.shader_hash,
+                                                    rule.rtv_index, error.what()).c_str());
         }
-        if (rendered_technique && previous_state.has_value()) {
-            previous_state->Apply(context.cmd_list);
-        }
-        if (rendered_technique) {
-            const std::lock_guard lock(insertion_data->mutex);
-            insertion_data->final_effect_runtimes_pending.insert(
-                    rendered_runtimes.begin(),
-                    rendered_runtimes.end());
-        }
+        return rendered;
     }
 
     template <typename Context>
     [[nodiscard]] renodx::utils::command_action::CallbackResult<Context> operator()(Context& context) const {
         if (is_rendering_inserted_effects || context.IsDispatch() || context.cmd_list == nullptr) return {};
 
+        struct DrawConfig {
+          uint64_t revision = 0;
+          EffectInsertionMode mode = EffectInsertionMode::automatic;
+          AutomaticEffectInsertionSourceSize source_size = AutomaticEffectInsertionSourceSize::swapchain;
+          std::vector<EffectInsertionRule> rules;
+          bool has_techniques = false;
+        };
+        static thread_local DrawConfig config;
+        if (config.revision != active_effect_insertion_rule_revision.load(std::memory_order_acquire)) {
+            const std::shared_lock lock(active_effect_insertion_rule_mutex);
+            config.mode = active_effect_insertion_mode;
+            config.source_size = active_automatic_effect_insertion_source_size;
+            config.rules = active_effect_insertion_rules;
+            config.has_techniques = !active_effect_insertion_techniques.empty();
+            config.revision = active_effect_insertion_rule_revision.load(std::memory_order_relaxed);
+        }
+        const auto& [rule_revision, mode, automatic_source_size, rules, has_techniques] = config;
+        if (mode == EffectInsertionMode::manual && (!has_techniques || rules.empty())) return {};
         auto* device = context.cmd_list->get_device();
-        if (device == nullptr || !IsEffectInsertionSupportedCommandList(context.cmd_list)) return {};
-        if (!IsEffectInsertionOutsideRenderPass(context.cmd_list)) return {};
-
-        const uint32_t shader_hash = renodx::utils::state::GetCurrentShaderHash(
-            context.cmd_list,
-            reshade::api::pipeline_stage::pixel_shader,
-            &context.bound_state_cache);
-        if (shader_hash == 0u) return {};
-        EffectInsertionMode mode = EffectInsertionMode::automatic;
-        AutomaticEffectInsertionSourceSize automatic_source_size =
-            AutomaticEffectInsertionSourceSize::swapchain;
-        std::vector<EffectInsertionRule> rules;
-        EffectInsertionRule rule = {};
-        size_t rule_index = 0u;
-        {
-            const std::lock_guard lock(active_effect_insertion_rule_mutex);
-            mode = active_effect_insertion_mode;
-            automatic_source_size = active_automatic_effect_insertion_source_size;
-            rules = active_effect_insertion_rules;
-        }
-
-        auto* runtime_data = renodx::utils::data::Get<renodx::utils::swapchain::DeviceData>(device);
-        if (runtime_data == nullptr) return {};
-        {
-            const std::shared_lock lock(runtime_data->mutex);
-            if (runtime_data->effect_runtimes.empty()) return {};
-        }
-
+        if (device == nullptr) return {};
         auto* insertion_data = renodx::utils::data::Get<EffectInsertionDeviceData>(device);
-        if (insertion_data == nullptr) return {};
+        if (insertion_data == nullptr || insertion_data->insertion_failed.load(std::memory_order_relaxed)) return {};
+                const bool explicit_api = device->get_api() == reshade::api::device_api::d3d12
+                                                                    || device->get_api() == reshade::api::device_api::vulkan;
+                auto* recording = (explicit_api ? renodx::utils::data::Get<EffectInsertionCommandListData>(context.cmd_list) : nullptr);
+                if (recording != nullptr) {
+                    // A later draw may already contain UI. Never insert late over it.
+                    const std::lock_guard command_lock(recording->mutex);
+                    recording->deferred.reset();
+                }
+        // Initialize new revisions even for copy-only output topologies.
+        if (mode == EffectInsertionMode::automatic && insertion_data->rule_revision.load(std::memory_order_relaxed) == rule_revision
+                        && !renodx::utils::swapchain::HasBackBufferRenderTarget(context.cmd_list)) {
+                    const auto mask = insertion_data->final_target_mask.load(std::memory_order_acquire);
+                    if (mask == 0u) return {};
+                    const auto* state = renodx::utils::command_action::GetSwapchainState(&context);
+                    if (state == nullptr || std::ranges::none_of(state->current_render_targets, [&](auto view) {
+                                const auto resource = GetLogicalResourceFromView(device, view);
+                                return resource.handle != 0u && (mask & TargetBit(resource.handle)) != 0u;
+                            })) return {};
+                }
+        const uint32_t shader_hash = renodx::utils::state::GetCurrentShaderHash(
+            context.cmd_list, reshade::api::pipeline_stage::pixel_shader, &context.bound_state_cache);
+        if (shader_hash == 0u) return {};
+        size_t rule_index = 0u;
+        if (mode == EffectInsertionMode::manual) {
+          while (rule_index < rules.size() && (!rules[rule_index].enabled || rules[rule_index].shader_hash != shader_hash)) {
+            ++rule_index;
+          }
+          if (rule_index == rules.size()) return {};
+        }
+        if (!IsEffectInsertionSupportedCommandList(context.cmd_list)) return {};
+        const bool outside_pass = IsEffectInsertionOutsideRenderPass(context.cmd_list);
+        EffectInsertionRule rule = {};
         {
-            const std::lock_guard lock(insertion_data->mutex);
-            const uint64_t rule_revision = active_effect_insertion_rule_revision.load();
+            std::unique_lock lock(insertion_data->mutex);
+            if (rule_revision != active_effect_insertion_rule_revision.load(std::memory_order_relaxed)) return {};
             if (insertion_data->rule_revision != rule_revision) {
                 LogAutomaticOutputModeTransition(
                     insertion_data->automatic_output_mode,
@@ -1325,109 +1325,121 @@ struct EffectInsertionCallback {
                 insertion_data->automatic_detector.Reset();
                 insertion_data->automatic_output_mode = AutomaticOutputMode::undecided;
                 insertion_data->automatic_final_target_active = false;
+                insertion_data->final_target_mask = 0u;
                 insertion_data->automatic_true_output_shader_hash = 0u;
                 insertion_data->automatic_true_output_resource = 0u;
                 insertion_data->automatic_final_target_resources.clear();
                 insertion_data->automatic_current_final_target_resources.clear();
+                insertion_data->automatic_swapchain_copies.clear();
                 insertion_data->automatic_final_target_detector.Reset();
                 insertion_data->rendered = false;
             }
-                if (mode == EffectInsertionMode::automatic) {
+            if (mode == EffectInsertionMode::automatic) {
+                if (explicit_api && recording == nullptr) return {};
+                const auto output_mode = insertion_data->automatic_output_mode;
+                const auto final_targets = (insertion_data->automatic_final_target_active
+                        ? insertion_data->automatic_final_target_resources
+                        : std::vector<uint64_t>{});
+                lock.unlock();
+
+                struct ClassifiedTarget {
+                    EffectInsertionRule rule;
+                    automatic_detection::SwapchainWriter writer;
+                };
+                std::vector<ClassifiedTarget> final_writers;
+                for (const uint64_t target_resource : final_targets) {
+                    EffectInsertionRule target_rule = {};
+                    if (!FindEffectInsertionRuleForResource(context.cmd_list, target_resource, target_rule)) continue;
+                    const auto desc = renodx::utils::resource::GetResourceDesc(device, {target_resource});
+                    if (desc.texture.width == 0u || desc.texture.height == 0u) continue;
+                    final_writers.push_back({
+                        .rule = target_rule,
+                        .writer = {
+                            .shader_hash = shader_hash,
+                            .rtv_index = target_rule.rtv_index,
+                            .target_resource = target_resource,
+                            .classification = GetMatchingPixelShaderResources(
+                                context.cmd_list, shader_hash, desc.texture.width, desc.texture.height, automatic_source_size),
+                        },
+                    });
+                }
+
+                static thread_local std::vector<reshade::api::resource> matching_resources;
+                matching_resources.clear();
+                EffectInsertionRule swapchain_rule = {};
+                reshade::api::resource swapchain_resource = {};
+                std::optional<automatic_detection::SwapchainWriter> swapchain_writer;
+                if (FindSwapchainEffectInsertionRule(context.cmd_list, swapchain_rule, &swapchain_resource)) {
+                    const auto desc = renodx::utils::resource::GetResourceDesc(device, swapchain_resource);
+                    if (desc.texture.width != 0u && desc.texture.height != 0u) {
+                        const bool collect_sources = output_mode != AutomaticOutputMode::swapchain
+                                                     && output_mode != AutomaticOutputMode::copy;
+                        swapchain_writer = {
+                            .shader_hash = shader_hash,
+                            .rtv_index = swapchain_rule.rtv_index,
+                            .target_resource = swapchain_resource.handle,
+                            .classification = GetMatchingPixelShaderResources(
+                                context.cmd_list, shader_hash, desc.texture.width, desc.texture.height,
+                                automatic_source_size, collect_sources ? &matching_resources : nullptr),
+                        };
+                    }
+                }
+                if (final_writers.empty() && !swapchain_writer) return {};
+
+                lock.lock();
+                if (insertion_data->rule_revision != rule_revision
+                        || active_effect_insertion_rule_revision.load(std::memory_order_relaxed) != rule_revision
+                        || insertion_data->automatic_output_mode != output_mode) return {};
+
+                std::unique_lock<std::shared_mutex> command_lock;
+                if (recording != nullptr) {
+                    command_lock = std::unique_lock(recording->mutex);
+                    if (recording->automatic_revision != rule_revision) {
+                        recording->ResetWriters(rule_revision);
+                    }
+                }
                 bool learned_final_target = false;
-                if (insertion_data->automatic_final_target_active) {
-                    for (const uint64_t target_resource : insertion_data->automatic_final_target_resources) {
-                        EffectInsertionRule target_rule = {};
-                        if (!FindEffectInsertionRuleForResource(context.cmd_list, target_resource, target_rule)) continue;
-                    const auto target_desc = renodx::utils::resource::GetResourceDesc(
-                            device,
-                            reshade::api::resource{target_resource});
-                    if (target_desc.texture.width == 0u || target_desc.texture.height == 0u) continue;
-                    const auto classification = GetMatchingPixelShaderResources(
-                            context.cmd_list,
-                            shader_hash,
-                            target_desc.texture.width,
-                            target_desc.texture.height,
-                            automatic_source_size);
-                        const bool is_learned = insertion_data->automatic_final_target_detector.IsLearned(
-                            shader_hash);
-                    const automatic_detection::SwapchainWriter writer = {
-                        .shader_hash = shader_hash,
-                        .rtv_index = target_rule.rtv_index,
-                        .target_resource = target_resource,
-                        .classification = classification,
-                    };
-                    if (device->get_api() == reshade::api::device_api::d3d12) {
-                        auto* command_list_data = renodx::utils::data::Get<EffectInsertionCommandListData>(
-                                context.cmd_list);
-                        if (command_list_data == nullptr) return {};
-                        const std::lock_guard command_list_lock(command_list_data->mutex);
-                        if (command_list_data->automatic_revision != rule_revision) {
-                            command_list_data->automatic_revision = rule_revision;
-                            command_list_data->automatic_writers.clear();
-                            command_list_data->automatic_final_target_writers.clear();
-                        }
-                        command_list_data->automatic_final_target_writers.push_back(writer);
+                for (const auto& [target_rule, writer] : final_writers) {
+                    if (!insertion_data->automatic_final_target_active
+                            || std::ranges::find(insertion_data->automatic_final_target_resources, writer.target_resource)
+                                == insertion_data->automatic_final_target_resources.end()) continue;
+                    if (insertion_data->automatic_final_target_detector.IsLearned(shader_hash)) {
+                        rule = target_rule;
+                        learned_final_target = true;
+                    }
+                    if (recording != nullptr) {
+                        recording->automatic_final_target_writers.push_back(writer);
+                        recording->has_automatic_records.store(true, std::memory_order_release);
                     } else {
                         insertion_data->automatic_final_target_detector.Record(writer);
                     }
-                        if (is_learned) {
-                            rule = target_rule;
-                            learned_final_target = true;
-                        }
-                    }
                 }
-
-                reshade::api::resource swapchain_resource = {0u};
                 bool learned_swapchain = false;
-                if (FindSwapchainEffectInsertionRule(context.cmd_list, rule, &swapchain_resource)) {
-                    const auto swapchain_desc = renodx::utils::resource::GetResourceDesc(
-                            device,
-                            swapchain_resource);
-                        if (swapchain_desc.texture.width == 0u || swapchain_desc.texture.height == 0u) return {};
-                    std::vector<reshade::api::resource> matching_resources;
-                    const auto classification = GetMatchingPixelShaderResources(
-                            context.cmd_list,
-                            shader_hash,
-                            swapchain_desc.texture.width,
-                            swapchain_desc.texture.height,
-                            automatic_source_size,
-                            &matching_resources);
-                    const automatic_detection::SwapchainWriter writer = {
-                        .shader_hash = shader_hash,
-                        .rtv_index = rule.rtv_index,
-                        .target_resource = swapchain_resource.handle,
-                        .classification = classification,
-                    };
-                      learned_swapchain = insertion_data->automatic_detector.IsLearned(shader_hash);
-                    if (device->get_api() == reshade::api::device_api::d3d12) {
-                        auto* command_list_data = renodx::utils::data::Get<EffectInsertionCommandListData>(
-                                context.cmd_list);
-                        if (command_list_data == nullptr) return {};
-
-                        const std::lock_guard command_list_lock(command_list_data->mutex);
-                        if (command_list_data->automatic_revision != rule_revision) {
-                            command_list_data->automatic_revision = rule_revision;
-                            command_list_data->automatic_writers.clear();
-                            command_list_data->automatic_final_target_writers.clear();
-                        }
-                        command_list_data->automatic_writers.push_back(writer);
-                        if (command_list_data->automatic_writers.size() == 1u) {
-                            insertion_data->automatic_current_final_target_resources.clear();
-                            for (const auto& resource : matching_resources) {
-                                insertion_data->automatic_current_final_target_resources.push_back(resource.handle);
+                if (swapchain_writer) {
+                    learned_swapchain = !insertion_data->automatic_final_target_active
+                                        && insertion_data->automatic_detector.IsLearned(shader_hash);
+                    if (learned_swapchain) {
+                        rule = swapchain_rule;
+                    }
+                    if (recording != nullptr) {
+                        recording->automatic_writers.push_back(*swapchain_writer);
+                        if (recording->automatic_writers.size() == 1u) {
+                            for (const auto resource : matching_resources) {
+                                recording->first_writer_sources.push_back(resource.handle);
                             }
                         }
+                        recording->has_automatic_records.store(true, std::memory_order_release);
                     } else {
-                        insertion_data->automatic_detector.Record(writer);
+                        insertion_data->automatic_detector.Record(*swapchain_writer);
                         if (insertion_data->automatic_detector.GetFrameWriterCount() == 1u) {
                             insertion_data->automatic_current_final_target_resources.clear();
-                            for (const auto& resource : matching_resources) {
+                            for (const auto resource : matching_resources) {
                                 insertion_data->automatic_current_final_target_resources.push_back(resource.handle);
                             }
                         }
                     }
                 }
-                if (insertion_data->rendered || (!learned_final_target && !learned_swapchain)) {
+                if (!has_techniques || insertion_data->rendered || (!learned_final_target && !learned_swapchain)) {
                     return {};
                 }
             } else {
@@ -1440,15 +1452,32 @@ struct EffectInsertionCallback {
                     if (!candidate.enabled || candidate.shader_hash != shader_hash) continue;
                     reshade::api::resource_view render_target = {0u};
                     if (!ResolveEffectRenderTarget(context.cmd_list, candidate, render_target)) continue;
-                    if (++insertion_data->occurrences[rule_index] != candidate.occurrence) continue;
+                    if (++insertion_data->occurrences[rule_index] != candidate.occurrence || found) continue;
                     rule = candidate;
                     found = true;
-                    break;
                 }
-                if (!found) return {};
+                if (!found || insertion_data->rendered) return {};
+            }
+            rule.shader_hash = shader_hash;
+            if (!outside_pass) {
+                reshade::api::resource_view view = {};
+                if (recording == nullptr || !ResolveEffectRenderTarget(context.cmd_list, rule, view)) return {};
+                const auto resource = device->get_resource_from_view(view);
+                if (resource.handle == 0u) return {};
+                const auto desc = renodx::utils::resource::GetResourceDesc(device, resource);
+                if (desc.texture.levels > 1u || desc.texture.depth_or_layers > 1u) return {};
+                const std::lock_guard command_lock(recording->mutex);
+                recording->deferred = EffectInsertionCommandListData::DeferredDraw{
+                    .rule = rule,
+                    .view = view,
+                    .resource = resource,
+                    .revision = rule_revision,
+                };
+                return {};
             }
             insertion_data->rendered = true;
-            insertion_data->render_rule = rule;
+            pending_rule = rule;
+            pending_rule_revision = rule_revision;
         }
         return {
                 .post_callback = RenderTechniques<Context>,
@@ -1463,9 +1492,8 @@ struct EffectInsertionDrawCaptureCallback {
         if (is_rendering_inserted_effects || context.IsDispatch() || context.cmd_list == nullptr) return {};
 
         auto* device = context.cmd_list->get_device();
-        if (device == nullptr || !IsEffectInsertionSupportedCommandList(context.cmd_list)) return {};
-        if (effect_insertion_capture_device.load() != device) return {};
-        if (!IsEffectInsertionOutsideRenderPass(context.cmd_list)) return {};
+        if (device == nullptr || effect_insertion_capture_device.load(std::memory_order_relaxed) != device) return {};
+        if (!IsEffectInsertionSupportedCommandList(context.cmd_list)) return {};
 
         auto* insertion_data = renodx::utils::data::Get<EffectInsertionDeviceData>(device);
         if (insertion_data == nullptr) return {};
@@ -1478,10 +1506,10 @@ struct EffectInsertionDrawCaptureCallback {
 
         auto* swapchain_state = renodx::utils::command_action::GetSwapchainState(&context);
         if (swapchain_state == nullptr) return {};
-        const auto render_targets = swapchain_state->current_render_targets;
+        const auto& render_targets = swapchain_state->current_render_targets;
 
         const std::lock_guard lock(insertion_data->mutex);
-        if (!insertion_data->capturing) return {};
+        if (!insertion_data->capturing || insertion_data->working_capture_truncated) return {};
         EffectInsertionDraw draw = {
             .draw_index = ++insertion_data->capture_draw_index,
             .shader_hash = shader_hash,
@@ -1495,8 +1523,7 @@ struct EffectInsertionDrawCaptureCallback {
             if (resource.handle == 0u) continue;
             const auto resource_desc = renodx::utils::resource::GetResourceDesc(device, resource);
             const auto view_desc = renodx::utils::resource::GetResourceViewDesc(device, render_target);
-            if (resource_desc.type != reshade::api::resource_type::texture_2d
-                    || resource_desc.texture.samples != 1u) {
+                if (!IsInsertionTarget(resource_desc)) {
                 continue;
             }
 
@@ -1528,9 +1555,7 @@ struct EffectInsertionDrawCaptureCallback {
 
 Setting* AddGlobalSetting(Setting* setting) {
   setting->is_global = true;
-  renodx::utils::settings::LoadSetting(
-      renodx::utils::settings::global_name,
-      setting);
+    setting->ReadFromConfig(renodx::utils::settings::global_name);
   settings.push_back(setting);
   return setting;
 }
@@ -1559,6 +1584,7 @@ void ApplyEffectInsertionConfiguration(
         active_effect_insertion_mode = mode;
         active_effect_insertion_rules = rules;
         ++active_effect_insertion_rule_revision;
+        active_effect_insertion_mode_atomic.store(static_cast<uint32_t>(mode), std::memory_order_release);
     }
     effect_insertion_config_dirty = false;
 }
@@ -1580,6 +1606,7 @@ void ApplyEffectInsertionTechniques(const std::vector<EffectInsertionTechnique>&
     selected_effect_insertion_techniques = techniques;
     const std::lock_guard lock(active_effect_insertion_rule_mutex);
     active_effect_insertion_techniques = techniques;
+    ++active_effect_insertion_rule_revision;
 }
 
 void SelectEffectInsertionTarget(
@@ -1614,8 +1641,8 @@ void RenderEffectInsertionResourcePreview(
         reshade::api::device* device,
         EffectInsertionDeviceData* insertion_data,
         reshade::api::resource_view render_target) {
-    if (device->get_api() == reshade::api::device_api::d3d12) {
-        ImGui::TextDisabled("Resource previews are unavailable for D3D12 captures because game descriptors are transient.");
+    if (device->get_api() == reshade::api::device_api::d3d12 || device->get_api() == reshade::api::device_api::vulkan) {
+        ImGui::TextDisabled("Live previews are disabled for explicit APIs because captured resource states may have changed.");
         return;
     }
 
@@ -1642,8 +1669,8 @@ void RenderEffectInsertionResourcePreview(
 
     const auto desc = renodx::utils::resource::GetResourceDesc(device, preview_resource);
 
-    if (desc.type != reshade::api::resource_type::texture_2d
-            && desc.type != reshade::api::resource_type::surface) {
+    if (desc.type != reshade::api::resource_type::texture_2d || desc.texture.samples != 1u
+        || (desc.usage & reshade::api::resource_usage::shader_resource) == 0) {
         ImGui::TextDisabled("The selected resource type cannot be previewed.");
         return;
     }
@@ -1722,22 +1749,19 @@ void RenderEffectInsertionResourcePreview(
     ImGui::Image(srv.handle, output_size, ImVec2(0.f, 0.f), ImVec2(1.f, 1.f));
 }
 
-void RenderEffectInsertionDrawView() {
-    EffectInsertionDeviceData* insertion_data = nullptr;
-    if (tracked_swapchain != nullptr) {
-        insertion_data = renodx::utils::data::Get<EffectInsertionDeviceData>(tracked_swapchain->get_device());
-    }
+void RenderEffectInsertionDrawView(reshade::api::device* device) {
+    auto* insertion_data = renodx::utils::data::Get<EffectInsertionDeviceData>(device);
     if (insertion_data == nullptr) {
-        ImGui::TextDisabled("Draw capture is available for D3D11, D3D12, and Vulkan swapchains.");
+        ImGui::TextDisabled("Waiting for a supported game device.");
         return;
     }
 
     bool capture_requested = false;
     bool capturing = false;
     bool captured_frame_truncated = false;
-    std::vector<EffectInsertionDraw> captured_draws;
+    std::shared_ptr<const std::vector<EffectInsertionDraw>> captured_draws;
     {
-        const std::lock_guard lock(insertion_data->mutex);
+        const std::shared_lock lock(insertion_data->mutex);
         capture_requested = insertion_data->capture_requested;
         capturing = insertion_data->capturing;
         captured_frame_truncated = insertion_data->captured_frame_truncated;
@@ -1756,7 +1780,7 @@ void RenderEffectInsertionDrawView() {
     } else if (capture_requested) {
         ImGui::TextDisabled("Capture queued...");
     } else {
-        ImGui::TextDisabled("%zu shaders captured", captured_draws.size());
+        ImGui::TextDisabled("%zu shaders captured", captured_draws ? captured_draws->size() : size_t{0});
     }
 
     if (captured_frame_truncated) {
@@ -1766,7 +1790,7 @@ void RenderEffectInsertionDrawView() {
                 MAX_CAPTURED_EFFECT_INSERTION_DRAWS);
     }
 
-    if (captured_draws.empty()) return;
+    if (!captured_draws || captured_draws->empty()) return;
 
     ImGui::TextDisabled("Only the last known draw for each pixel shader is shown. Selection updates the draft manual point.");
     constexpr ImGuiTableFlags table_flags = ImGuiTableFlags_Borders
@@ -1784,7 +1808,7 @@ void RenderEffectInsertionDrawView() {
     ImGui::TableSetupColumn("Manual point");
     ImGui::TableHeadersRow();
 
-    for (const auto& draw : captured_draws) {
+    for (const auto& draw : *captured_draws) {
             ImGui::PushID(static_cast<int>(draw.draw_index));
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);
@@ -1891,11 +1915,11 @@ void RenderEffectInsertionDrawView() {
     ImGui::EndTable();
 
     const auto selected_draw = std::ranges::find_if(
-            captured_draws,
+            *captured_draws,
             [](const EffectInsertionDraw& draw) {
                 return draw.shader_hash == selected_effect_insertion_shader_hash;
             });
-    if (selected_draw == captured_draws.end()) return;
+    if (selected_draw == captured_draws->end()) return;
 
     const auto selected_target = std::ranges::find_if(
             selected_draw->targets,
@@ -1938,7 +1962,7 @@ void RenderEffectInsertionDrawView() {
 
     ImGui::SeparatorText("Resource Preview");
     RenderEffectInsertionResourcePreview(
-            tracked_swapchain->get_device(),
+            device,
             insertion_data,
             target.view);
 }
@@ -2086,15 +2110,9 @@ void RenderEffectInsertionTechniqueSettings(reshade::api::effect_runtime* runtim
             selected_effect_insertion_techniques.size() == 1u ? "" : "s");
 }
 
-void RenderAutomaticDebugInfo() {
+void RenderAutomaticDebugInfo(reshade::api::device* device) {
     ImGui::SeparatorText("Automatic Status");
-    if (tracked_swapchain == nullptr) {
-        ImGui::TextDisabled("Waiting for a supported D3D11 or D3D12 swapchain.");
-        return;
-    }
-
-    auto* insertion_data = renodx::utils::data::Get<EffectInsertionDeviceData>(
-            tracked_swapchain->get_device());
+    auto* insertion_data = renodx::utils::data::Get<EffectInsertionDeviceData>(device);
     if (insertion_data == nullptr) {
         ImGui::TextDisabled("Waiting for automatic detection.");
         return;
@@ -2113,7 +2131,7 @@ void RenderAutomaticDebugInfo() {
     std::optional<automatic_detection::Promotion> last_final_target_promotion;
     std::vector<automatic_detection::SwapchainWriter> last_final_target_writers;
     {
-        const std::lock_guard lock(insertion_data->mutex);
+        const std::shared_lock lock(insertion_data->mutex);
         output_mode = insertion_data->automatic_output_mode;
         final_target_active = insertion_data->automatic_final_target_active;
         true_output_shader_hash = insertion_data->automatic_true_output_shader_hash;
@@ -2254,7 +2272,7 @@ void RenderAutomaticDebugInfo() {
 
 void RenderEffectInsertionSettings(reshade::api::effect_runtime* runtime) {
     bool changed = false;
-    RenderEffectInsertionDrawView();
+    RenderEffectInsertionDrawView(runtime->get_device());
     RenderEffectInsertionTechniqueSettings(runtime);
     ImGui::SeparatorText("Insertion Mode");
 
@@ -2285,8 +2303,8 @@ void RenderEffectInsertionSettings(reshade::api::effect_runtime* runtime) {
         ImGui::TextWrapped(
                 "Learns the post-process draw before UI-like work. Games with multiple swapchain writers use "
                 "swapchain mode; games with one stable true-output writer use its matching source texture in final mode.");
-        RenderAutomaticDebugInfo();
-        ImGui::TextDisabled("Automatic matching inspects the live D3D11/D3D12/Vulkan pixel-shader bindings.");
+        RenderAutomaticDebugInfo(runtime->get_device());
+        ImGui::TextDisabled("Automatic matching inspects pixel-shader texture bindings. Native render passes are not interrupted.");
         return;
     }
 
@@ -2415,7 +2433,14 @@ void RenderEffectInsertionSettings(reshade::api::effect_runtime* runtime) {
             }
             ImGui::PopID();
         }
-    } else if (manual_effect_insertion_rules_dirty && ImGui::Button("Save cleared points")) {
+        if (!draft_effect_insertion_rules.empty()
+                && manual_effect_insertion_rules_dirty && ImGui::Button("Save manual points")) {
+            ApplyEffectInsertionConfiguration(EffectInsertionMode::manual, draft_effect_insertion_rules);
+            manual_effect_insertion_rules_dirty = false;
+        }
+    }
+    if (draft_effect_insertion_rules.empty()
+            && manual_effect_insertion_rules_dirty && ImGui::Button("Save cleared points")) {
         ApplyEffectInsertionConfiguration(EffectInsertionMode::manual, draft_effect_insertion_rules);
         manual_effect_insertion_rules_dirty = false;
     }
@@ -2465,6 +2490,7 @@ void ConfigureEffectInsertion() {
     manual_effect_insertion_rules_dirty = false;
     selected_effect_insertion_techniques = LoadEffectInsertionTechniques();
     active_effect_insertion_mode = saved_effect_insertion_mode;
+    active_effect_insertion_mode_atomic.store(static_cast<uint32_t>(saved_effect_insertion_mode), std::memory_order_release);
     active_automatic_effect_insertion_source_size = saved_automatic_effect_insertion_source_size;
     active_effect_insertion_rules = saved_effect_insertion_rules;
     active_effect_insertion_techniques = selected_effect_insertion_techniques;
@@ -2475,24 +2501,11 @@ void ConfigureEffectInsertion() {
     selected_effect_insertion_shader_hash = draft_effect_insertion_rule.shader_hash;
     SetShaderHashText(draft_effect_insertion_rule.shader_hash);
 
-    renodx::utils::command_action::Register(
-            EffectInsertionCallback{},
-            {
-                    .command_types = renodx::utils::command_action::COMMAND_TYPE_DIRECT_DRAW
-                                                     | renodx::utils::command_action::COMMAND_TYPE_INDIRECT,
-            });
-    renodx::utils::command_action::Register(
-            EffectInsertionDrawCaptureCallback{},
-            {
-                    .command_types = renodx::utils::command_action::COMMAND_TYPE_DIRECT_DRAW
-                                                     | renodx::utils::command_action::COMMAND_TYPE_INDIRECT,
-            });
-
         if (active_effect_insertion_mode == EffectInsertionMode::manual && !active_effect_insertion_rules.empty()) {
         reshade::log::message(
                 reshade::log::level::info,
                 std::format(
-            "RenoDX Upgrade: {} manual D3D11/D3D12 ReShade insertion point(s) configured.",
+            "RenoDX Upgrade: {} manual ReShade insertion point(s) configured.",
                 active_effect_insertion_rules.size())
                         .c_str());
     }
@@ -2512,18 +2525,7 @@ void ConfigureEffectInsertionFeature() {
 }
 
 float GetDisplayRefreshRate() {
-    if (tracked_swapchain == nullptr) return 0.f;
-
-    const auto display_info =
-            renodx::utils::swapchain::GetDisplayInfo(tracked_swapchain);
-    if (!display_info.display_config.has_value()) return 0.f;
-
-    const auto refresh_rate =
-            display_info.display_config->targetInfo.refreshRate;
-    if (refresh_rate.Denominator == 0u) return 0.f;
-
-    return static_cast<float>(refresh_rate.Numerator)
-                 / static_cast<float>(refresh_rate.Denominator);
+    return display_refresh_rate.load(std::memory_order_relaxed);
 }
 
 void ApplyFPSLimit(float limiter_enabled, float limit_value) {
@@ -2562,18 +2564,51 @@ void SetFPSLimitToVRR() {
 }
 
 void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
-    tracked_swapchain = swapchain;
     auto* device = swapchain->get_device();
+    const auto count = swapchain->get_back_buffer_count();
+    if (count == 0u) {
+        reshade::log::message(
+                reshade::log::level::warning,
+                "RenoDX Upgrade: swapchain has no backbuffers; skipping initialization.");
+        return;
+    }
+        const auto first_buffer = swapchain->get_back_buffer(0);
+        if (first_buffer.handle == 0u) {
+            reshade::log::message(reshade::log::level::warning, "RenoDX Upgrade: invalid backbuffer; skipping initialization.");
+            return;
+        }
+        const auto format = device->get_resource_desc(first_buffer).texture.format;
+    reshade::log::message(
+            reshade::log::level::info,
+            std::format(
+                    "RenoDX Upgrade: api={:#x} resize={} buffers={} format={} proxy_device={}",
+                    static_cast<uint32_t>(device->get_api()),
+                    resize,
+                    count,
+                    static_cast<uint32_t>(format),
+                    renodx::utils::device_proxy::IsProxyDevice(device))
+                    .c_str());
+    const auto display = renodx::utils::swapchain::GetDisplayInfo(swapchain);
+    if (display.display_config.has_value()) {
+        const auto rate = display.display_config->targetInfo.refreshRate;
+        if (rate.Denominator != 0u) {
+            display_refresh_rate.store(
+                    static_cast<float>(rate.Numerator) / static_cast<float>(rate.Denominator),
+                    std::memory_order_relaxed);
+        }
+    }
+    if (!effect_insertion_enabled || renodx::utils::device_proxy::IsProxyDevice(device)) return;
     auto* data = renodx::utils::data::Get<EffectInsertionDeviceData>(device);
     if (data == nullptr) return;
 
-    const std::lock_guard lock(data->mutex);
-    data->swapchain_rtvs.reserve(swapchain->get_back_buffer_count());
-    for (uint32_t index = 0u; index < swapchain->get_back_buffer_count(); ++index) {
+    const std::lock_guard runtime_lock(data->effect_runtime_mutex);
+    for (uint32_t index = 0u; index < count; ++index) {
         const auto resource = swapchain->get_back_buffer(index);
+        if (resource.handle == 0u || data->swapchain_rtvs.contains(resource.handle)) continue;
         const auto desc = device->get_resource_desc(resource);
+        if (desc.texture.samples != 1u) continue;
         reshade::api::resource_view view = {0u};
-        device->create_resource_view(
+        if (!device->create_resource_view(
                 resource,
                 reshade::api::resource_usage::render_target,
                 reshade::api::resource_view_desc(
@@ -2583,24 +2618,54 @@ void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
                         1u,
                         0u,
                         1u),
-                &view);
-        data->swapchain_rtvs.push_back(view);
+                &view) || view.handle == 0u) {
+              reshade::log::message(reshade::log::level::warning,
+                  std::format("RenoDX Upgrade: failed to create final RTV {} (format={}); skipping this buffer.",
+                      index, static_cast<uint32_t>(desc.texture.format)).c_str());
+              continue;
+            }
+            data->swapchain_rtvs.emplace(resource.handle, EffectInsertionDeviceData::OutputView{.owner = swapchain, .view = view});
     }
 }
 
 void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
     auto* device = swapchain->get_device();
     auto* data = renodx::utils::data::Get<EffectInsertionDeviceData>(device);
-    if (data != nullptr) {
-        const std::lock_guard lock(data->mutex);
-        for (const auto view : data->swapchain_rtvs) {
-            if (view.handle != 0u) device->destroy_resource_view(view);
+        if (data == nullptr) return;
+        const std::lock_guard runtime_lock(data->effect_runtime_mutex);
+        for (auto it = data->swapchain_rtvs.begin(); it != data->swapchain_rtvs.end();) {
+            if (it->second.owner != swapchain) {
+                ++it;
+                continue;
+            }
+            const auto view = it->second.view;
+            it = data->swapchain_rtvs.erase(it);
+            device->destroy_resource_view(view);
         }
-        data->swapchain_rtvs.clear();
+        if (data->swapchain_rtvs.empty()) {
+            const std::lock_guard lock(data->mutex);
+            data->rule_revision = 0u;
+            data->captured_draws.reset();
+            data->working_draws.clear();
+            data->final_effect_runtimes_pending.clear();
+            data->capturing = false;
+            effect_insertion_capture_device.compare_exchange_strong(device, nullptr);
     }
-    if (tracked_swapchain == swapchain) {
-        tracked_swapchain = nullptr;
-    }
+}
+
+void OnInitRuntime(reshade::api::effect_runtime* runtime) {
+    auto* data = renodx::utils::data::Get<EffectInsertionDeviceData>(runtime->get_device());
+    if (data == nullptr) return;
+    const std::lock_guard lock(data->effect_runtime_mutex);
+    data->runtimes.insert(runtime);
+}
+
+void OnDestroyRuntime(reshade::api::effect_runtime* runtime) {
+    auto* data = renodx::utils::data::Get<EffectInsertionDeviceData>(runtime->get_device());
+    if (data == nullptr) return;
+    const std::lock_guard lock(data->effect_runtime_mutex);
+    data->runtimes.erase(runtime);
+    data->final_effect_runtimes_pending.erase(runtime);
 }
 
 void OnInitCommandList(reshade::api::command_list* cmd_list) {
@@ -2616,12 +2681,65 @@ void OnResetCommandList(reshade::api::command_list* cmd_list) {
     if (data == nullptr) return;
 
     const std::lock_guard lock(data->mutex);
-    data->automatic_revision = 0u;
-    data->automatic_writers.clear();
-    data->automatic_final_target_writers.clear();
-    data->automatic_swapchain_copies.clear();
+    data->ResetWriters(0u);
+    data->deferred.reset();
     data->graphics_pipeline_layout = {0u};
     data->graphics_descriptor_tables.clear();
+}
+
+// end_render_pass fires *before* the native pass ends. A later barrier is the
+// first point where both pass completion and the new target state are known.
+void OnBarrier(reshade::api::command_list* cmd_list, uint32_t count, const reshade::api::resource* resources,
+                             const reshade::api::resource_usage* before, const reshade::api::resource_usage* after) {
+    if (is_rendering_inserted_effects || count == 0u || resources == nullptr || before == nullptr || after == nullptr) return;
+    auto* recording = renodx::utils::data::Get<EffectInsertionCommandListData>(cmd_list);
+    if (recording == nullptr) return;
+    using Usage = reshade::api::resource_usage;
+    uint32_t i = 0u;
+    const auto deferred = [&] {
+        const std::lock_guard lock(recording->mutex);
+        if (recording->deferred) {
+            for (; i < count; ++i) {
+                if (resources[i] == recording->deferred->resource) {
+                    return std::exchange(recording->deferred, std::nullopt);
+                }
+            }
+        }
+        return std::optional<EffectInsertionCommandListData::DeferredDraw>{};
+    }();
+    if (!deferred) return;
+    const auto& draw = *deferred;
+    if (before[i] != Usage::render_target || !IsEffectInsertionOutsideRenderPass(cmd_list)
+            || draw.revision != active_effect_insertion_rule_revision.load()) return;
+    const auto state = after[i];
+    if (state != Usage::render_target && state != Usage::shader_resource && state != Usage::copy_source
+            && state != Usage::present) return;
+    for (uint32_t j = i + 1; j < count; ++j) {
+        if (resources[j] == draw.resource) return;
+    }
+    auto* device = cmd_list->get_device();
+    auto* data = renodx::utils::data::Get<EffectInsertionDeviceData>(device);
+    if (data == nullptr || !renodx::utils::resource::IsKnownResourceView(draw.view)
+            || device->get_resource_from_view(draw.view) != draw.resource) return;
+    {
+        const std::lock_guard lock(data->mutex);
+        if (data->rule_revision != draw.revision || data->rendered) return;
+        data->rendered = true;
+    }
+    constexpr auto target = Usage::render_target;
+    if (state != target) {
+        cmd_list->barrier(1, &draw.resource, &state, &target);
+    }
+    const bool rendered = EffectInsertionCallback::Render(cmd_list, data, draw.rule, draw.view, draw.revision);
+    if (state != target) {
+        cmd_list->barrier(1, &draw.resource, &target, &state);
+    }
+    if (!rendered) {
+        const std::lock_guard lock(data->mutex);
+        if (data->rule_revision == draw.revision) {
+            data->rendered = false;
+        }
+    }
 }
 
 void OnBindDescriptorTables(
@@ -2631,13 +2749,18 @@ void OnBindDescriptorTables(
         uint32_t first,
         uint32_t count,
     const reshade::api::descriptor_table* tables) {
-    if (cmd_list->get_device()->get_api() != reshade::api::device_api::vulkan
+        const auto api = cmd_list->get_device()->get_api();
+        if ((api != reshade::api::device_api::vulkan && api != reshade::api::device_api::d3d12)
             || (static_cast<uint32_t>(stages)
                 & static_cast<uint32_t>(reshade::api::shader_stage::pixel)) == 0u) return;
     auto* data = renodx::utils::data::Get<EffectInsertionCommandListData>(cmd_list);
     if (data == nullptr) return;
-    if (data->graphics_pipeline_layout != layout) data->graphics_descriptor_tables.clear();
-    data->graphics_pipeline_layout = layout;
+    const std::lock_guard lock(data->mutex);
+    if (data->graphics_pipeline_layout != layout) {
+        data->graphics_descriptor_tables.clear();
+        data->graphics_pipeline_layout = layout;
+    }
+    if (count == 0u || tables == nullptr || first >= 256u || count > 256u - first) return;
     if (data->graphics_descriptor_tables.size() < first + count) {
         data->graphics_descriptor_tables.resize(first + count);
     }
@@ -2650,18 +2773,17 @@ void RecordSwapchainCopy(
         reshade::api::command_list* cmd_list,
         const automatic_detection::SwapchainCopy& copy) {
     const uint64_t rule_revision = active_effect_insertion_rule_revision.load();
-    if (cmd_list->get_device()->get_api() == reshade::api::device_api::d3d12) {
+    if (cmd_list->get_device()->get_api() == reshade::api::device_api::d3d12
+        || cmd_list->get_device()->get_api() == reshade::api::device_api::vulkan) {
         auto* command_list_data = renodx::utils::data::Get<EffectInsertionCommandListData>(cmd_list);
         if (command_list_data == nullptr) return;
 
         const std::lock_guard lock(command_list_data->mutex);
         if (command_list_data->automatic_revision != rule_revision) {
-            command_list_data->automatic_revision = rule_revision;
-            command_list_data->automatic_writers.clear();
-            command_list_data->automatic_final_target_writers.clear();
-            command_list_data->automatic_swapchain_copies.clear();
+            command_list_data->ResetWriters(rule_revision);
         }
         command_list_data->automatic_swapchain_copies.push_back(copy);
+        command_list_data->has_automatic_records.store(true, std::memory_order_release);
     } else {
         auto* data = renodx::utils::data::Get<EffectInsertionDeviceData>(cmd_list->get_device());
         if (data == nullptr) return;
@@ -2676,16 +2798,14 @@ bool OnCopyResource(
         reshade::api::command_list* cmd_list,
         reshade::api::resource source,
         reshade::api::resource dest) {
-    auto* swapchain = tracked_swapchain;
-    if (swapchain == nullptr || swapchain->get_device() != cmd_list->get_device()) return false;
-
+    if (active_effect_insertion_mode_atomic.load(std::memory_order_acquire)
+            == static_cast<uint32_t>(EffectInsertionMode::manual)) return false;
     bool targets_swapchain = false;
-    for (uint32_t index = 0u; index < swapchain->get_back_buffer_count(); ++index) {
-        if (swapchain->get_back_buffer(index).handle == dest.handle) {
-            targets_swapchain = true;
-            break;
-        }
-    }
+    renodx::utils::resource::GetLiveResourceInfo(
+            dest,
+            [&targets_swapchain](const auto& info) {
+                targets_swapchain = info.is_swap_chain;
+            });
     if (!targets_swapchain) return false;
 
     RecordSwapchainCopy(cmd_list, {
@@ -2705,20 +2825,15 @@ bool OnCopyTextureRegion(
         uint32_t dest_subresource,
         const reshade::api::subresource_box* dest_box,
         reshade::api::filter_mode filter) {
-    auto* swapchain = tracked_swapchain;
-    if (swapchain == nullptr || swapchain->get_device() != cmd_list->get_device()) return false;
-
-    reshade::api::resource current_back_buffer = {0u};
-    for (uint32_t index = 0u; index < swapchain->get_back_buffer_count(); ++index) {
-        const auto back_buffer = swapchain->get_back_buffer(index);
-        if (back_buffer.handle == dest.handle) {
-            current_back_buffer = back_buffer;
-            break;
-        }
-    }
-    if (current_back_buffer.handle == 0u) return false;
-
-    const auto back_buffer_desc = renodx::utils::resource::GetResourceDesc(cmd_list->get_device(), current_back_buffer);
+    if (active_effect_insertion_mode_atomic.load(std::memory_order_acquire)
+            == static_cast<uint32_t>(EffectInsertionMode::manual)) return false;
+    reshade::api::resource_desc back_buffer_desc = {};
+    renodx::utils::resource::GetLiveResourceInfo(
+            dest,
+            [&back_buffer_desc](const auto& info) {
+                if (info.is_swap_chain) back_buffer_desc = info.desc;
+            });
+    if (!IsInsertionTarget(back_buffer_desc) || dest_subresource != 0u) return false;
     const auto get_region_size = [cmd_list](
                                          reshade::api::resource resource,
                                          uint32_t subresource,
@@ -2728,14 +2843,16 @@ bool OnCopyTextureRegion(
         }
         const auto desc = renodx::utils::resource::GetResourceDesc(cmd_list->get_device(), resource);
         const uint32_t levels = std::max(static_cast<uint32_t>(desc.texture.levels), 1u);
-        const uint32_t mip = subresource % levels;
+        const uint32_t mip = std::min(subresource % levels, 31u);
         return std::pair{
             std::max(desc.texture.width >> mip, 1u),
             std::max(desc.texture.height >> mip, 1u),
         };
     };
     const auto source_size = get_region_size(source, source_subresource, source_box);
-    const auto dest_size = get_region_size(dest, dest_subresource, dest_box);
+    const auto dest_size = (dest_box == nullptr
+            ? std::pair{back_buffer_desc.texture.width, back_buffer_desc.texture.height}
+            : get_region_size(dest, dest_subresource, dest_box));
     if (source_size.first != back_buffer_desc.texture.width
             || source_size.second != back_buffer_desc.texture.height
             || dest_size.first != back_buffer_desc.texture.width
@@ -2754,53 +2871,42 @@ bool OnCopyTextureRegion(
 void OnExecuteCommandList(
         reshade::api::command_queue* queue,
         reshade::api::command_list* cmd_list) {
-    if (queue->get_device()->get_api() != reshade::api::device_api::d3d12) return;
+    if (queue->get_device()->get_api() != reshade::api::device_api::d3d12
+        && queue->get_device()->get_api() != reshade::api::device_api::vulkan) return;
 
     auto* command_list_data = renodx::utils::data::Get<EffectInsertionCommandListData>(cmd_list);
-    if (command_list_data == nullptr) return;
-
-    uint64_t writer_revision = 0u;
-    std::vector<automatic_detection::SwapchainWriter> writers;
-    std::vector<automatic_detection::SwapchainWriter> final_target_writers;
-    std::vector<automatic_detection::SwapchainCopy> swapchain_copies;
-    {
-        const std::lock_guard lock(command_list_data->mutex);
-        writer_revision = command_list_data->automatic_revision;
-        writers = command_list_data->automatic_writers;
-        final_target_writers = command_list_data->automatic_final_target_writers;
-        swapchain_copies = command_list_data->automatic_swapchain_copies;
-    }
-    if ((writers.empty() && final_target_writers.empty() && swapchain_copies.empty())
-            || writer_revision != active_effect_insertion_rule_revision.load()) return;
-
-    const uint32_t submission_order =
-            automatic_submission_counter.fetch_add(1u, std::memory_order_relaxed) + 1u;
-    for (auto& writer : writers) {
-        writer.submission_order = submission_order;
-    }
-    for (auto& writer : final_target_writers) {
-        writer.submission_order = submission_order;
-    }
-    for (auto& copy : swapchain_copies) {
-        copy.submission_order = submission_order;
-    }
+    if (command_list_data == nullptr || !command_list_data->has_automatic_records.load(std::memory_order_acquire)) return;
 
     auto* data = renodx::utils::data::Get<EffectInsertionDeviceData>(queue->get_device());
     if (data == nullptr) return;
-
-    const std::lock_guard lock(data->mutex);
-    if (data->rule_revision == writer_revision) {
-        data->automatic_detector.Record(writers);
-        data->automatic_final_target_detector.Record(final_target_writers);
-        data->automatic_swapchain_copies.insert(
-            data->automatic_swapchain_copies.end(),
-            swapchain_copies.begin(),
-            swapchain_copies.end());
+        const std::lock_guard lock(data->mutex);
+        const std::shared_lock command_lock(command_list_data->mutex);
+        if (command_list_data->automatic_revision == 0u
+                || command_list_data->automatic_revision != data->rule_revision
+                || command_list_data->automatic_revision != active_effect_insertion_rule_revision.load()) return;
+        const auto order = automatic_submission_counter.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (!command_list_data->automatic_writers.empty() && data->automatic_detector.GetFrameWriterCount() == 0u) {
+            data->automatic_current_final_target_resources = command_list_data->first_writer_sources;
+        }
+        for (auto writer : command_list_data->automatic_writers) {
+            writer.submission_order = order;
+            data->automatic_detector.Record(writer);
+        }
+        for (auto writer : command_list_data->automatic_final_target_writers) {
+            writer.submission_order = order;
+            data->automatic_final_target_detector.Record(writer);
+        }
+        for (auto copy : command_list_data->automatic_swapchain_copies) {
+            copy.submission_order = order;
+            data->automatic_swapchain_copies.push_back(copy);
     }
 }
 
 void OnInitDevice(reshade::api::device* device) {
-    if (device->get_api() != reshade::api::device_api::d3d11
+    if (renodx::utils::device_proxy::IsCreatingProxyDevice() || renodx::utils::device_proxy::IsProxyDevice(device)) return;
+    if (device->get_api() != reshade::api::device_api::d3d9
+            && device->get_api() != reshade::api::device_api::d3d10
+            && device->get_api() != reshade::api::device_api::d3d11
             && device->get_api() != reshade::api::device_api::d3d12
             && device->get_api() != reshade::api::device_api::vulkan) {
         return;
@@ -2813,33 +2919,41 @@ void OnDestroyDevice(reshade::api::device* device) {
     effect_insertion_capture_device.compare_exchange_strong(capture_device, nullptr);
     auto* data = renodx::utils::data::Get<EffectInsertionDeviceData>(device);
     if (data == nullptr) return;
-    {
-        const std::lock_guard lock(data->mutex);
-        for (const auto& preview_srv : data->preview_srvs) {
-            if (preview_srv.second.view.handle != 0u) {
-                device->destroy_resource_view(preview_srv.second.view);
+        auto previews = std::move(data->preview_srvs);
+        auto outputs = std::move(data->swapchain_rtvs);
+    renodx::utils::data::Delete(device, data);
+        for (const auto& [handle, preview] : previews) {
+            if (preview.view.handle != 0u) {
+                device->destroy_resource_view(preview.view);
             }
         }
-        data->preview_srvs.clear();
-    }
-    renodx::utils::data::Delete(device, data);
+        for (const auto& [handle, output] : outputs) {
+            device->destroy_resource_view(output.view);
+        }
 }
 
 void OnDestroyResource(reshade::api::device* device, reshade::api::resource resource) {
     auto* data = renodx::utils::data::Get<EffectInsertionDeviceData>(device);
     if (data == nullptr) return;
 
-    const std::lock_guard lock(data->mutex);
+    std::vector<reshade::api::resource_view> retired;
+    std::unique_lock lock(data->mutex);
+    std::erase(data->automatic_final_target_resources, resource.handle);
+    std::erase(data->automatic_current_final_target_resources, resource.handle);
     for (auto pair = data->preview_srvs.begin(); pair != data->preview_srvs.end();) {
         if (pair->second.resource.handle != resource.handle) {
             ++pair;
             continue;
         }
         if (pair->second.view.handle != 0u) {
-            device->destroy_resource_view(pair->second.view);
+            retired.push_back(pair->second.view);
         }
         pair = data->preview_srvs.erase(pair);
     }
+        lock.unlock();
+        for (const auto view : retired) {
+            device->destroy_resource_view(view);
+        }
 }
 
 void OnReshadeOverlay(reshade::api::effect_runtime* runtime) {
@@ -2849,21 +2963,19 @@ void OnReshadeOverlay(reshade::api::effect_runtime* runtime) {
     auto* data = renodx::utils::data::Get<EffectInsertionDeviceData>(device);
     if (data == nullptr) return;
 
-    reshade::api::resource_view render_target = {0u};
-    bool insertion_rendered = false;
-    {
-        const std::lock_guard lock(data->mutex);
-        const uint32_t index = runtime->get_current_back_buffer_index();
-        if (index >= data->swapchain_rtvs.size()) return;
-        insertion_rendered = data->final_effect_runtimes_pending.erase(runtime) != 0u;
-        render_target = data->swapchain_rtvs[index];
-    }
-    if (render_target.handle == 0u) return;
+    const std::lock_guard runtime_lock(data->effect_runtime_mutex);
+    if (data->insertion_failed || !data->runtimes.contains(runtime)) return;
+    const bool insertion_rendered = data->final_effect_runtimes_pending.erase(runtime) != 0u;
+    if (runtime->get_current_back_buffer_index() >= runtime->get_back_buffer_count()) return;
+    const auto resource = runtime->get_current_back_buffer();
+    const auto output = data->swapchain_rtvs.find(resource.handle);
+    if (output == data->swapchain_rtvs.end()) return;
+    const auto render_target = output->second.view;
 
     EffectInsertionMode mode = EffectInsertionMode::automatic;
     std::vector<EffectInsertionTechnique> inserted_techniques;
     {
-        const std::lock_guard lock(active_effect_insertion_rule_mutex);
+        const std::shared_lock lock(active_effect_insertion_rule_mutex);
         mode = active_effect_insertion_mode;
         inserted_techniques = active_effect_insertion_techniques;
     }
@@ -2872,7 +2984,7 @@ void OnReshadeOverlay(reshade::api::effect_runtime* runtime) {
         if (!insertion_rendered && !render_automatic_mode_fallback) return;
 
     std::vector<reshade::api::effect_technique> techniques_to_render;
-    const std::lock_guard runtime_lock(data->effect_runtime_mutex);
+    if (!insertion_rendered && inserted_techniques.empty()) return;
     runtime->enumerate_techniques(
             nullptr,
             [&techniques_to_render, &inserted_techniques, insertion_rendered](
@@ -2903,8 +3015,8 @@ void OnReshadeOverlay(reshade::api::effect_runtime* runtime) {
 
     auto* cmd_list = runtime->get_command_queue()->get_immediate_command_list();
     if (cmd_list == nullptr) return;
-    const bool needs_barriers = device->get_api() == reshade::api::device_api::d3d12;
-    const auto resource = runtime->get_current_back_buffer();
+    const bool needs_barriers = device->get_api() == reshade::api::device_api::d3d12
+                                || device->get_api() == reshade::api::device_api::vulkan;
     if (needs_barriers) {
         const auto state_present = reshade::api::resource_usage::present;
         const auto state_render_target = reshade::api::resource_usage::render_target;
@@ -2915,8 +3027,16 @@ void OnReshadeOverlay(reshade::api::effect_runtime* runtime) {
         EffectRenderingScope() { is_rendering_inserted_effects = true; }
         ~EffectRenderingScope() { is_rendering_inserted_effects = false; }
     } effect_rendering_scope;
-    for (const auto technique : techniques_to_render) {
-        runtime->render_technique(technique, cmd_list, render_target, render_target);
+        try {
+            ObserveRenderFaults("final effects", 0u, [&] {
+                for (const auto technique : techniques_to_render) {
+                    runtime->render_technique(technique, cmd_list, render_target, render_target);
+                }
+            });
+        } catch (const std::exception& error) {
+            data->insertion_failed = true;
+            reshade::log::message(reshade::log::level::error,
+                    std::format("RenoDX Upgrade: disabled insertion after final effects failed: {}", error.what()).c_str());
     }
 
     if (needs_barriers) {
@@ -2936,23 +3056,14 @@ void OnPresent(
     auto* data = renodx::utils::data::Get<EffectInsertionDeviceData>(swapchain->get_device());
     if (data == nullptr) return;
 
-    if (swapchain->get_device()->get_api() == reshade::api::device_api::d3d12) {
-        bool acquire_effect_runtime_lock = false;
-        {
-            const std::lock_guard lock(data->mutex);
-            if (!data->effect_runtime_present_lock_held) {
-                data->effect_runtime_present_lock_held = true;
-                acquire_effect_runtime_lock = true;
-            }
-        }
-        if (acquire_effect_runtime_lock) {
-            data->effect_runtime_mutex.lock();
-        }
+    {
+        const std::lock_guard runtime_lock(data->effect_runtime_mutex);
+        data->present_in_progress = true;
     }
 
     bool use_automatic_insertion = false;
     {
-        const std::lock_guard lock(active_effect_insertion_rule_mutex);
+        const std::shared_lock lock(active_effect_insertion_rule_mutex);
         use_automatic_insertion = active_effect_insertion_mode == EffectInsertionMode::automatic;
     }
     const std::lock_guard lock(data->mutex);
@@ -2963,31 +3074,25 @@ void OnPresent(
                                   : 0u;
         const uint32_t swapchain_writer_count = static_cast<uint32_t>(
             data->automatic_detector.GetFrameWriterCount(current_back_buffer_resource));
-        const auto current_swapchain_copy_count = static_cast<uint32_t>(std::ranges::count_if(
-                data->automatic_swapchain_copies,
-                [current_back_buffer_resource](const automatic_detection::SwapchainCopy& copy) {
-                    return copy.target_resource == current_back_buffer_resource;
-                }));
+        uint32_t current_swapchain_copy_count = 0u;
+        const automatic_detection::SwapchainCopy* matching_copy = nullptr;
+        for (const auto& copy : data->automatic_swapchain_copies) {
+            if (copy.target_resource != current_back_buffer_resource) continue;
+            matching_copy = &copy;
+            if (++current_swapchain_copy_count > 1u) break;
+        }
         const bool swapchain_mode_learned =
             data->automatic_detector.HasLearnedCandidate();
         const AutomaticOutputMode previous_output_mode = data->automatic_output_mode;
         std::string transition_reason;
         if (data->automatic_output_mode == AutomaticOutputMode::copy) {
             if (current_swapchain_copy_count == 1u) {
-                const auto copy_iterator = std::ranges::find(
-                    data->automatic_swapchain_copies,
-                    current_back_buffer_resource,
-                    &automatic_detection::SwapchainCopy::target_resource);
-                if (copy_iterator == data->automatic_swapchain_copies.end()) {
-                    data->automatic_detector.ClearFrame();
-                    return;
-                }
-                data->automatic_current_final_target_resources = {copy_iterator->source_resource};
+                data->automatic_current_final_target_resources = {matching_copy->source_resource};
                 if (std::ranges::find(
                             data->automatic_final_target_resources,
-                            copy_iterator->source_resource)
+                            matching_copy->source_resource)
                         == data->automatic_final_target_resources.end()) {
-                    data->automatic_final_target_resources.push_back(copy_iterator->source_resource);
+                    data->automatic_final_target_resources.push_back(matching_copy->source_resource);
                 }
             }
             data->automatic_true_output_shader_hash = 0u;
@@ -2995,22 +3100,14 @@ void OnPresent(
             data->automatic_final_target_active = !data->automatic_final_target_resources.empty();
             data->automatic_detector.ClearFrame();
         } else if (swapchain_writer_count == 0u && current_swapchain_copy_count == 1u) {
-            const auto copy_iterator = std::ranges::find(
-                data->automatic_swapchain_copies,
-                current_back_buffer_resource,
-                &automatic_detection::SwapchainCopy::target_resource);
-            if (copy_iterator == data->automatic_swapchain_copies.end()) {
-                data->automatic_detector.ClearFrame();
-                return;
-            }
             data->automatic_output_mode = AutomaticOutputMode::copy;
             transition_reason = std::format(
                 "no swapchain draw writer and one swapchain-sized {} to the current backbuffer",
-                GetCopyOperationName(copy_iterator->operation));
+                GetCopyOperationName(matching_copy->operation));
             data->automatic_true_output_shader_hash = 0u;
             data->automatic_true_output_resource = current_back_buffer_resource;
             data->automatic_detector.ClearFrame();
-            data->automatic_current_final_target_resources = {copy_iterator->source_resource};
+            data->automatic_current_final_target_resources = {matching_copy->source_resource};
             data->automatic_final_target_active = true;
             data->automatic_final_target_resources =
                 data->automatic_current_final_target_resources;
@@ -3048,6 +3145,10 @@ void OnPresent(
                 data->automatic_final_target_active = true;
                 data->automatic_final_target_resources =
                         data->automatic_current_final_target_resources;
+            } else {
+                data->automatic_final_target_active = false;
+                data->automatic_final_target_resources.clear();
+                data->automatic_final_target_detector.Reset();
             }
         } else if (swapchain_writer_count > 1u) {
             data->automatic_output_mode = AutomaticOutputMode::swapchain;
@@ -3076,11 +3177,16 @@ void OnPresent(
             data->automatic_output_mode,
             transition_reason.empty() ? "Automatic topology changed" : transition_reason);
 
-        if (data->automatic_final_target_active) {
+                uint64_t mask = 0u;
+                if (data->automatic_final_target_active) {
+                        for (const auto handle : data->automatic_final_target_resources) {
+                            mask |= TargetBit(handle);
+                        }
             (void)data->automatic_final_target_detector.PromoteFirstFrameCandidate(
                     0u,
                     true);
         }
+                data->final_target_mask.store(mask, std::memory_order_release);
         data->automatic_swapchain_copies.clear();
     }
     std::ranges::fill(data->occurrences, 0u);
@@ -3099,7 +3205,7 @@ void OnPresent(
                 last_draws.push_back(std::move(draw));
             }
         }
-        data->captured_draws = std::move(last_draws);
+        data->captured_draws = std::make_shared<const std::vector<EffectInsertionDraw>>(std::move(last_draws));
         data->captured_frame_truncated = data->working_capture_truncated;
         data->working_draws.clear();
         data->capture_occurrences.clear();
@@ -3121,7 +3227,7 @@ void OnFinishPresent(
     auto* data = renodx::utils::data::Get<EffectInsertionDeviceData>(swapchain->get_device());
     if (data == nullptr) return;
 
-    bool release_effect_runtime_lock = false;
+    const std::lock_guard runtime_lock(data->effect_runtime_mutex);
     {
         const std::lock_guard lock(data->mutex);
         // OnPresent promotes and clears the game writers, but ReShade's normal
@@ -3130,55 +3236,54 @@ void OnFinishPresent(
         data->automatic_detector.ClearFrame();
         data->automatic_final_target_detector.ClearFrame();
         data->automatic_swapchain_copies.clear();
-        if (swapchain->get_device()->get_api() == reshade::api::device_api::d3d12
-                && data->effect_runtime_present_lock_held) {
-            data->effect_runtime_present_lock_held = false;
-            release_effect_runtime_lock = true;
-        }
     }
-    if (release_effect_runtime_lock) {
-        data->effect_runtime_mutex.unlock();
-    }
+    data->present_in_progress = false;
 }
 
 void ConfigureSwapchain() {
   renodx::mods::swapchain::use_resource_cloning = true;
+  renodx::mods::swapchain::use_auto_cloning = true;
   renodx::mods::swapchain::use_resize_buffer = false;
-    // The compatibility path copies the scRGB back buffer to a temporary clone
-    // before drawing it back. That copy-back sequence is not reliable for the
-    // generic D3D12 upgrade path, so use the normal clone redirection instead.
-    renodx::mods::swapchain::swapchain_proxy_compatibility_mode = false;
+  // Avoid the compatibility copy-back sequence on D3D12.
+  renodx::mods::swapchain::swapchain_proxy_compatibility_mode = false;
   renodx::mods::swapchain::swap_chain_proxy_shaders = {
-      {
-          reshade::api::device_api::d3d11,
-          {
-              .vertex_shader = __swap_chain_proxy_vertex_shader_dx11,
-              .pixel_shader = __swap_chain_proxy_pixel_shader_dx11,
-          },
-      },
-      {
-          reshade::api::device_api::d3d12,
-          {
-              .vertex_shader = __swap_chain_proxy_vertex_shader_dx12,
-              .pixel_shader = __swap_chain_proxy_pixel_shader_dx12,
-          },
-      },
+      {reshade::api::device_api::d3d9, {
+          // The destination device, not the D3D9 source, runs the pass.
+          .vertex_shader = __swap_chain_proxy_vertex_shader_dx11,
+          .pixel_shader = __swap_chain_proxy_pixel_shader_dx11,
+      }},
+      {reshade::api::device_api::d3d10, {
+          .vertex_shader = __proxy_dx10_vs,
+          .pixel_shader = __proxy_dx10_ps,
+      }},
+      {reshade::api::device_api::vulkan, {
+          .vertex_shader = __swap_chain_proxy_vertex_shader,
+          .pixel_shader = __swap_chain_proxy_pixel_shader,
+      }},
+      {reshade::api::device_api::d3d11, {
+          .vertex_shader = __swap_chain_proxy_vertex_shader_dx11,
+          .pixel_shader = __swap_chain_proxy_pixel_shader_dx11,
+      }},
+      {reshade::api::device_api::d3d12, {
+          .vertex_shader = __swap_chain_proxy_vertex_shader_dx12,
+          .pixel_shader = __swap_chain_proxy_pixel_shader_dx12,
+      }},
   };
 
   auto* output_setting = AddGlobalSetting(new Setting{
       .key = "OutputFormat",
       .value_type = SettingValueType::INTEGER,
-            .default_value = 0.f,
+    .default_value = 1.f,
       .label = "Output Format",
       .section = "Swapchain Upgrade",
-    .tooltip = "Selects the upgraded swapchain format and color space. None leaves the game's swapchain unchanged.",
-        .labels = {"None", "scRGB (RGBA16F)", "HDR10 (RGB10A2)"},
+            .tooltip = "Select the format and color space expected by your output effect. D3D9 uses a D3D11 proxy automatically. Requires restart.",
+            .labels = {"None", "scRGB (RGBA16F)", "HDR10 (RGB10A2)"},
   });
 
-  renodx::mods::swapchain::use_resize_buffer = output_setting->GetValue() == 0.f;
-  renodx::mods::swapchain::use_resize_buffer_on_demand = output_setting->GetValue() == 0.f;
-  
-  renodx::mods::swapchain::SetUseHDR10(output_setting->GetValue() == 2.f);
+    const float output = output_setting->GetValue();
+    upgrade_output = output == 1.f || output == 2.f;
+    if (!upgrade_output) return;
+    renodx::mods::swapchain::SetUseHDR10(output == 2.f);
   renodx::utils::device_proxy::SetIntermediateFormat(
       reshade::api::format::r16g16b16a16_float);
 
@@ -3227,20 +3332,17 @@ void ConfigureSwapchain() {
       restore_state_setting->GetValue() == 1.f;
 }
 
+bool OnCreateDevice(reshade::api::device_api api, [[maybe_unused]] uint32_t& api_version) {
+    if (api == reshade::api::device_api::d3d9 && !renodx::utils::device_proxy::UseProxyRequested()) {
+        renodx::utils::device_proxy::SetProxyEnabled(true);
+        renodx::mods::swapchain::set_color_space = false;
+        ApplyFPSLimit(fps_limiter_enabled, fps_limit_value);
+        reshade::log::message(reshade::log::level::info, "RenoDX Upgrade: D3D9Ex source, D3D11 presentation proxy enabled.");
+    }
+    return false;
+}
+
 void ConfigureDeviceProxy() {
-  device_proxy_setting = AddGlobalSetting(new Setting{
-      .key = "UseDeviceProxy",
-      .value_type = SettingValueType::BOOLEAN,
-      .default_value = 0.f,
-      .label = "Use Device Proxy",
-      .section = "Device Proxy",
-      .tooltip = "Presents through a separate D3D11 device and swapchain. Use this when the game's rendering API cannot create the requested output directly.",
-  });
-
-  const bool use_device_proxy = device_proxy_setting->GetValue() == 1.f;
-  renodx::mods::swapchain::use_device_proxy = use_device_proxy;
-  renodx::mods::swapchain::set_color_space = !use_device_proxy;
-
   auto* source_wait_setting = AddGlobalSetting(new Setting{
       .key = "DeviceProxySourceWaitIdle",
       .value_type = SettingValueType::BOOLEAN,
@@ -3249,8 +3351,7 @@ void ConfigureDeviceProxy() {
       .section = "Device Proxy",
       .tooltip = "Waits for the game's device before transferring each frame. Enable only to troubleshoot synchronization issues.",
       .is_visible = []() {
-        return device_proxy_setting != nullptr
-               && device_proxy_setting->GetValue() == 1.f;
+        return renodx::utils::device_proxy::UseProxyRequested();
       },
   });
   renodx::mods::swapchain::device_proxy_wait_idle_source =
@@ -3264,8 +3365,7 @@ void ConfigureDeviceProxy() {
       .section = "Device Proxy",
       .tooltip = "Waits for the proxy device before presenting each frame. Enable only to troubleshoot synchronization issues.",
       .is_visible = []() {
-        return device_proxy_setting != nullptr
-               && device_proxy_setting->GetValue() == 1.f;
+        return renodx::utils::device_proxy::UseProxyRequested();
       },
   });
   renodx::mods::swapchain::device_proxy_wait_idle_destination =
@@ -3309,7 +3409,7 @@ void ConfigureResourceUpgrades() {
     });
 
     const float value = setting->GetValue();
-    if (value <= 0.f) continue;
+    if (value != UPGRADE_TYPE_OUTPUT_SIZE && value != UPGRADE_TYPE_OUTPUT_RATIO && value != UPGRADE_TYPE_ANY_SIZE) continue;
 
     renodx::mods::swapchain::resource_upgrade_infos.push_back({
         .old_format = format,
@@ -3321,6 +3421,7 @@ void ConfigureResourceUpgrades() {
                 ? renodx::mods::swapchain::ResourceUpgradeInfo::BACK_BUFFER
                 : renodx::mods::swapchain::ResourceUpgradeInfo::ANY),
         .usage_include = usage_include,
+        .usage_exclude = reshade::api::resource_usage::depth_stencil,
     });
 
     std::stringstream message;
@@ -3400,6 +3501,16 @@ void ConfigureFPSLimiter() {
     });
 }
 
+void OnInitResourceDevice(reshade::api::device* device) {
+    if (!renodx::utils::resource::upgrade::SetUpgradeInfos(
+                device,
+                renodx::mods::swapchain::resource_upgrade_infos)) {
+        reshade::log::message(
+                reshade::log::level::error,
+                "RenoDX Upgrade: resource tracking unavailable; skipping upgrade rules.");
+    }
+}
+
 void Initialize() {
   renodx::utils::settings::overlay_title = "RenoDX Upgrade";
   renodx::utils::settings::global_name = "renodx-upgrade";
@@ -3408,9 +3519,18 @@ void Initialize() {
   AddStartupNotice();
     ConfigureEffectInsertionFeature();
   ConfigureSwapchain();
-  ConfigureDeviceProxy();
+    const char* output_name = "off";
+    if (upgrade_output) {
+        ConfigureDeviceProxy();
+        output_name = renodx::mods::swapchain::target_format == reshade::api::format::r16g16b16a16_float ? "scRGB" : "HDR10";
+    }
   ConfigureResourceUpgrades();
     ConfigureFPSLimiter();
+    reshade::log::message(
+            reshade::log::level::info,
+            std::format("RenoDX Upgrade: output={} resource_rules={} insertion={} techniques={}",
+                                    output_name, renodx::mods::swapchain::resource_upgrade_infos.size(),
+                                    effect_insertion_enabled, active_effect_insertion_techniques.size()).c_str());
 }
 
 }  // namespace
@@ -3420,72 +3540,116 @@ extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION =
     "Generic resource and swapchain upgrade utility with frame limiter and ReShade insert point";
 
 BOOL APIENTRY DllMain(HMODULE h_module, DWORD reason, LPVOID reserved) {
+    using Event = reshade::addon_event;
+    const auto insertion_events = [reason] {
+        const auto bind = [reason]<Event event>(auto callback) {
+            if (reason == DLL_PROCESS_ATTACH) {
+                reshade::register_event<event>(callback);
+            } else {
+                reshade::unregister_event<event>(callback);
+            }
+        };
+        bind.operator()<Event::init_device>(OnInitDevice);
+        bind.operator()<Event::destroy_device>(OnDestroyDevice);
+        bind.operator()<Event::init_effect_runtime>(OnInitRuntime);
+        bind.operator()<Event::destroy_effect_runtime>(OnDestroyRuntime);
+        bind.operator()<Event::init_command_list>(OnInitCommandList);
+        bind.operator()<Event::destroy_command_list>(OnDestroyCommandList);
+        bind.operator()<Event::reset_command_list>(OnResetCommandList);
+        bind.operator()<Event::bind_descriptor_tables>(OnBindDescriptorTables);
+        bind.operator()<Event::barrier>(OnBarrier);
+        bind.operator()<Event::execute_command_list>(OnExecuteCommandList);
+        bind.operator()<Event::copy_resource>(OnCopyResource);
+        bind.operator()<Event::copy_texture_region>(OnCopyTextureRegion);
+        bind.operator()<Event::destroy_swapchain>(OnDestroySwapchain);
+        bind.operator()<Event::present>(OnPresent);
+        bind.operator()<Event::finish_present>(OnFinishPresent);
+        bind.operator()<Event::destroy_resource>(OnDestroyResource);
+        bind.operator()<Event::reshade_overlay>(OnReshadeOverlay);
+    };
   switch (reason) {
     case DLL_PROCESS_ATTACH:
       if (!reshade::register_addon(h_module)) return FALSE;
-      if (!initialized) {
+            try {
         Initialize();
         initialized = true;
+            } catch (const std::exception& error) {
+                reshade::log::message(reshade::log::level::error, "RenoDX Upgrade: configuration failed; aborting attach.");
+                reshade::log::message(reshade::log::level::error, error.what());
+                reshade::unregister_addon(h_module);
+                return FALSE;
       }
 
-        renodx::utils::settings::Use(reason, &settings);
-                if (effect_insertion_enabled) {
-                    reshade::register_event<reshade::addon_event::init_device>(OnInitDevice);
-                    reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
-                    reshade::register_event<reshade::addon_event::init_command_list>(OnInitCommandList);
-                    reshade::register_event<reshade::addon_event::destroy_command_list>(OnDestroyCommandList);
-                    reshade::register_event<reshade::addon_event::reset_command_list>(OnResetCommandList);
-                    reshade::register_event<reshade::addon_event::bind_descriptor_tables>(OnBindDescriptorTables);
-                    reshade::register_event<reshade::addon_event::execute_command_list>(OnExecuteCommandList);
-                    reshade::register_event<reshade::addon_event::copy_resource>(OnCopyResource);
-                    reshade::register_event<reshade::addon_event::copy_texture_region>(OnCopyTextureRegion);
-                    reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
-                    reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
-                    reshade::register_event<reshade::addon_event::present>(OnPresent);
-                    reshade::register_event<reshade::addon_event::finish_present>(OnFinishPresent);
-                    reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
-                    reshade::register_event<reshade::addon_event::reshade_overlay>(OnReshadeOverlay);
-                    reshade::register_overlay("RenoDX Pipeline Insert", OnRegisterPipelineInsertOverlay);
-
-                    renodx::utils::descriptor::trace_descriptor_tables = true;
-                    renodx::utils::descriptor::Use(reason);
-                    renodx::utils::pipeline_layout::Use(reason);
-                    renodx::utils::shader::use_shader_cache = true;
-                    renodx::utils::shader::Use(reason);
-                    renodx::utils::state::Use(reason);
-                    renodx::utils::command_action::Use(reason);
+            renodx::utils::settings::Use(reason, &settings);
+            if (effect_insertion_enabled) {
+                insertion_events();
+                reshade::register_overlay("RenoDX Pipeline Insert", OnRegisterPipelineInsertOverlay);
+                renodx::utils::descriptor::trace_descriptor_tables = true;
+                renodx::utils::descriptor::Use(reason);
+                renodx::utils::pipeline_layout::Use(reason);
+                renodx::utils::shader::use_shader_cache = true;
+                renodx::utils::shader::Use(reason);
+                renodx::utils::state::use_snapshot = true;
+                renodx::utils::state::Use(reason);
+                renodx::utils::command_action::Register(
+                        EffectInsertionCallback{},
+                        {
+                                .command_types = renodx::utils::command_action::COMMAND_TYPE_DIRECT_DRAW
+                                                 | renodx::utils::command_action::COMMAND_TYPE_INDIRECT,
+                        });
+                renodx::utils::command_action::Register(
+                        EffectInsertionDrawCaptureCallback{},
+                        {
+                                .command_types = renodx::utils::command_action::COMMAND_TYPE_DIRECT_DRAW
+                                                 | renodx::utils::command_action::COMMAND_TYPE_INDIRECT,
+                        });
+                renodx::utils::command_action::Use(reason);
+            }
+            if (upgrade_output) {
+                // Register before the DX9Ex callback, which can consume create_device.
+                reshade::register_event<Event::create_device>(OnCreateDevice);
+                renodx::utils::device_upgrade::use_dx9ex_upgrade = true;
+                renodx::utils::device_proxy::Use(reason);
+                renodx::mods::swapchain::Use(reason);
+            } else {
+                renodx::utils::swapchain::Use(reason);
+                if (!renodx::mods::swapchain::resource_upgrade_infos.empty()) {
+                    renodx::utils::resource::upgrade::Use(reason);
+                    reshade::register_event<Event::init_device>(OnInitResourceDevice);
                 }
-        renodx::mods::swapchain::Use(reason);
+            }
+            reshade::register_event<Event::init_swapchain>(OnInitSwapchain);
       break;
     case DLL_PROCESS_DETACH:
-        renodx::mods::swapchain::Use(reason);
-                if (effect_insertion_enabled) {
-                    reshade::unregister_overlay("RenoDX Pipeline Insert", OnRegisterPipelineInsertOverlay);
-                    reshade::unregister_event<reshade::addon_event::reshade_overlay>(OnReshadeOverlay);
-                    reshade::unregister_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
-                    reshade::unregister_event<reshade::addon_event::finish_present>(OnFinishPresent);
-                    reshade::unregister_event<reshade::addon_event::present>(OnPresent);
-                    reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
-                    reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
-                    reshade::unregister_event<reshade::addon_event::execute_command_list>(OnExecuteCommandList);
-                    reshade::unregister_event<reshade::addon_event::copy_resource>(OnCopyResource);
-                    reshade::unregister_event<reshade::addon_event::copy_texture_region>(OnCopyTextureRegion);
-                    reshade::unregister_event<reshade::addon_event::reset_command_list>(OnResetCommandList);
-                    reshade::unregister_event<reshade::addon_event::bind_descriptor_tables>(OnBindDescriptorTables);
-                    reshade::unregister_event<reshade::addon_event::destroy_command_list>(OnDestroyCommandList);
-                    reshade::unregister_event<reshade::addon_event::init_command_list>(OnInitCommandList);
-                    reshade::unregister_event<reshade::addon_event::init_device>(OnInitDevice);
-                    reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
-
-                    renodx::utils::command_action::Unregister(EffectInsertionCallback{});
-                    renodx::utils::command_action::Unregister(EffectInsertionDrawCaptureCallback{});
-                    renodx::utils::command_action::Use(reason);
-                    renodx::utils::state::Use(reason);
-                    renodx::utils::shader::Use(reason);
-                    renodx::utils::pipeline_layout::Use(reason);
-                    renodx::utils::descriptor::Use(reason);
+            if (!initialized) break;
+            reshade::unregister_event<Event::init_swapchain>(OnInitSwapchain);
+            if (upgrade_output) {
+                // The swapchain module detaches the proxy only when it was activated.
+                const bool proxy_active = renodx::utils::device_proxy::UseProxyRequested();
+                renodx::mods::swapchain::Use(reason);
+                if (!proxy_active) {
+                    renodx::utils::device_proxy::Use(reason);
                 }
-        renodx::utils::settings::Use(reason, &settings);
+                reshade::unregister_event<Event::create_device>(OnCreateDevice);
+            } else {
+                if (!renodx::mods::swapchain::resource_upgrade_infos.empty()) {
+                    reshade::unregister_event<Event::init_device>(OnInitResourceDevice);
+                    renodx::utils::resource::upgrade::Use(reason);
+                }
+                renodx::utils::swapchain::Use(reason);
+            }
+            if (effect_insertion_enabled) {
+                reshade::unregister_overlay("RenoDX Pipeline Insert", OnRegisterPipelineInsertOverlay);
+                insertion_events();
+                renodx::utils::command_action::Unregister(EffectInsertionCallback{});
+                renodx::utils::command_action::Unregister(EffectInsertionDrawCaptureCallback{});
+                renodx::utils::command_action::Use(reason);
+                renodx::utils::state::Use(reason);
+                renodx::utils::shader::Use(reason);
+                renodx::utils::pipeline_layout::Use(reason);
+                renodx::utils::descriptor::Use(reason);
+            }
+            renodx::utils::settings::Use(reason, &settings);
       reshade::unregister_addon(h_module);
       break;
   }

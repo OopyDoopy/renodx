@@ -104,6 +104,7 @@ inline std::vector<SrvBinding> ParseDxbcSrvBindings(std::string_view disassembly
         start = end == std::string_view::npos ? disassembly.size() : end + 1u;
 
         std::match_results<std::string_view::const_iterator> match;
+        if (line.find("dcl_resource_") == std::string_view::npos) continue;
         if (!std::regex_match(line.begin(), line.end(), match, declaration_regex)
                 || (match[1].str() != "T" && match[1].str() != "t")) {
             continue;
@@ -142,9 +143,13 @@ inline std::vector<SrvBinding> ParseSpirvSrvBindings(std::span<const uint8_t> by
         return {};
     }
 
-    std::vector<uint32_t> words(bytecode.size() / sizeof(uint32_t));
-    std::memcpy(words.data(), bytecode.data(), bytecode.size());
-    if (words.front() != spirv_magic) return {};
+    const size_t total_words = bytecode.size() / sizeof(uint32_t);
+    const auto read_word = [&](size_t index) {
+        uint32_t word;
+        std::memcpy(&word, bytecode.data() + index * sizeof(word), sizeof(word));
+        return word;
+    };
+    if (read_word(0u) != spirv_magic) return {};
 
     struct Variable {
         uint32_t type = 0u;
@@ -162,36 +167,37 @@ inline std::vector<SrvBinding> ParseSpirvSrvBindings(std::span<const uint8_t> by
     std::unordered_map<uint32_t, Decorations> decorations;
     std::vector<Variable> variables;
 
-    for (size_t offset = 5u; offset < words.size();) {
-        const uint16_t word_count = static_cast<uint16_t>(words[offset] >> 16u);
-        const uint16_t opcode = static_cast<uint16_t>(words[offset]);
-        if (word_count == 0u || word_count > words.size() - offset) return {};
+    for (size_t offset = 5u; offset < total_words;) {
+        const uint32_t instruction = read_word(offset);
+        const uint16_t word_count = static_cast<uint16_t>(instruction >> 16u);
+        const uint16_t opcode = static_cast<uint16_t>(instruction);
+        if (word_count == 0u || word_count > total_words - offset) return {};
 
         switch (opcode) {
             case op_type_image:
             case op_type_sampled_image:
-                if (word_count >= 3u) image_types.insert(words[offset + 1u]);
+                if (word_count >= 3u) image_types.insert(read_word(offset + 1u));
                 break;
             case op_type_array:
             case op_type_runtime_array:
-                if (word_count >= 3u) contained_types[words[offset + 1u]] = words[offset + 2u];
+                if (word_count >= 3u) contained_types[read_word(offset + 1u)] = read_word(offset + 2u);
                 break;
             case op_type_pointer:
-                if (word_count >= 4u) contained_types[words[offset + 1u]] = words[offset + 3u];
+                if (word_count >= 4u) contained_types[read_word(offset + 1u)] = read_word(offset + 3u);
                 break;
             case op_variable:
-                if (word_count >= 4u && words[offset + 3u] == storage_class_uniform_constant) {
-                    variables.push_back({.type = words[offset + 1u], .id = words[offset + 2u]});
+                if (word_count >= 4u && read_word(offset + 3u) == storage_class_uniform_constant) {
+                    variables.push_back({.type = read_word(offset + 1u), .id = read_word(offset + 2u)});
                 }
                 break;
             case op_decorate:
                 if (word_count >= 4u) {
-                    auto& decoration = decorations[words[offset + 1u]];
-                    if (words[offset + 2u] == decoration_binding) {
-                        decoration.binding = words[offset + 3u];
+                    auto& decoration = decorations[read_word(offset + 1u)];
+                    if (read_word(offset + 2u) == decoration_binding) {
+                        decoration.binding = read_word(offset + 3u);
                         decoration.has_binding = true;
-                    } else if (words[offset + 2u] == decoration_descriptor_set) {
-                        decoration.descriptor_set = words[offset + 3u];
+                    } else if (read_word(offset + 2u) == decoration_descriptor_set) {
+                        decoration.descriptor_set = read_word(offset + 3u);
                         decoration.has_descriptor_set = true;
                     }
                 }
