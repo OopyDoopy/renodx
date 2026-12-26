@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: MIT
  */
 
+ // Commit 159b06aad76376291c0cc44413d162d7bf8d377b adds a new resource upgrade method for this addon specifically, which is complete slop code.
+ // This change fixes CPU performance issues, but we should check if the problem gets resolved with future core changes.
+
 #define ImTextureID ImU64
 
 #include <algorithm>
