@@ -8,14 +8,17 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <windows.h>
+#include <d3d12.h>
 
 #include <deps/imgui/imgui.h>
 #include <embed/shaders.h>
@@ -24,7 +27,6 @@
 #include "../../mods/shader.hpp"
 #include "../../utils/platform.hpp"
 #include "../../utils/random.hpp"
-#include "../../utils/resource_upgrade.hpp"
 #include "../../utils/settings.hpp"
 #include "../../utils/swapchain.hpp"
 #include "../../utils/windowing.hpp"
@@ -376,33 +378,194 @@ void OnPresetOff() {
   renodx::utils::settings::UpdateSettings({{"ToneMapType", 0.f}, {"BloomMode", 0.f}, {"BloomStrength", 100.f}, {"FilmGrainMode", 0.f}});
 }
 
-void OnInitDevice(reshade::api::device* device) {
-  if (device->get_api() != reshade::api::device_api::d3d12) return;
-  if (upgrade_resources == 0.f) return;
+struct UpgradedResource {
+  reshade::api::device* device = nullptr;
+  reshade::api::resource clone = {0u};
+  reshade::api::format format = reshade::api::format::unknown;
+};
 
-  const auto required_usage = reshade::api::resource_usage::render_target
-                              | reshade::api::resource_usage::unordered_access
-                              | reshade::api::resource_usage::shader_resource;
-  const auto new_format = (device->check_format_support(reshade::api::format::r9g9b9e5, required_usage)
-                               ? reshade::api::format::r9g9b9e5
-                               : reshade::api::format::r16g16b16a16_float);
-  std::vector<renodx::utils::resource::ResourceUpgradeInfo> upgrades = {{
-      .old_format = reshade::api::format::r11g11b10_float,
-      .new_format = new_format,
-      .use_resource_view_cloning = true,
-      .view_upgrades = (new_format == reshade::api::format::r9g9b9e5
-                            ? renodx::utils::resource::VIEW_UPGRADES_R9G9B9E5
-                            : renodx::utils::resource::VIEW_UPGRADES_RGBA16F),
-      .dimensions = {
-          .width = renodx::utils::resource::ResourceUpgradeInfo::BACK_BUFFER,
-          .height = renodx::utils::resource::ResourceUpgradeInfo::BACK_BUFFER,
-          .depth = 1,
-      },
-  }};
-  renodx::utils::resource::upgrade::SetUpgradeInfos(device, upgrades);
+struct ResourceUpgradeState {
+  std::shared_mutex mutex;
+  std::unordered_map<uint64_t, UpgradedResource> resources;
+  std::atomic<uint32_t> width = 0u;
+  std::atomic<uint32_t> height = 0u;
+  std::atomic<reshade::api::format> format = reshade::api::format::unknown;
+  std::atomic<size_t> count = 0u;
+} resource_upgrade;
+
+thread_local bool in_internal_resource_op = false;
+
+struct InternalResourceScope {
+  bool previous = in_internal_resource_op;
+  InternalResourceScope() { in_internal_resource_op = true; }
+  ~InternalResourceScope() { in_internal_resource_op = previous; }
+};
+
+void OnInitDevice(reshade::api::device* device) {
+  if (device->get_api() != reshade::api::device_api::d3d12 || upgrade_resources == 0.f) return;
+  const auto usage = reshade::api::resource_usage::render_target | reshade::api::resource_usage::unordered_access
+                     | reshade::api::resource_usage::shader_resource;
+  resource_upgrade.format.store(device->check_format_support(reshade::api::format::r9g9b9e5, usage)
+                                    ? reshade::api::format::r9g9b9e5
+                                    : reshade::api::format::r16g16b16a16_float,
+                                std::memory_order_relaxed);
+}
+
+void OnDestroyDevice(reshade::api::device* device) {
+  std::vector<reshade::api::resource> clones;
+  {
+    const std::unique_lock lock(resource_upgrade.mutex);
+    for (auto it = resource_upgrade.resources.begin(); it != resource_upgrade.resources.end();) {
+      if (it->second.device != device) {
+        ++it;
+        continue;
+      }
+      clones.push_back(it->second.clone);
+      it = resource_upgrade.resources.erase(it);
+      resource_upgrade.count.fetch_sub(1u, std::memory_order_relaxed);
+    }
+  }
+  const InternalResourceScope guard;
+  for (const auto clone : clones) {
+    device->destroy_resource(clone);
+  }
+  resource_upgrade.format.store(reshade::api::format::unknown, std::memory_order_relaxed);
+}
+
+void OnInitResource(reshade::api::device* device, const reshade::api::resource_desc& desc,
+                    const reshade::api::subresource_data*, reshade::api::resource_usage initial_state,
+                    reshade::api::resource resource) {
+  if (in_internal_resource_op || upgrade_resources == 0.f || device->get_api() != reshade::api::device_api::d3d12
+      || resource.handle == 0u || desc.type != reshade::api::resource_type::texture_2d
+      || desc.texture.format != reshade::api::format::r11g11b10_float || desc.texture.depth_or_layers != 1)
+    return;
+  const auto format = resource_upgrade.format.load(std::memory_order_relaxed);
+  if (format == reshade::api::format::unknown || desc.texture.width == 0u || desc.texture.height == 0u
+      || desc.texture.width != resource_upgrade.width.load(std::memory_order_relaxed)
+      || desc.texture.height != resource_upgrade.height.load(std::memory_order_relaxed))
+    return;
+  auto clone_desc = desc;
+  clone_desc.texture.format = format;
+  clone_desc.flags = reshade::api::resource_flags::none;
+  reshade::api::resource clone = {0u};
+  const InternalResourceScope guard;
+  if (!device->create_resource(clone_desc, nullptr, initial_state, &clone, nullptr) || clone.handle == 0u) return;
+  {
+    const std::unique_lock lock(resource_upgrade.mutex);
+    if (resource_upgrade.resources
+            .emplace(resource.handle, UpgradedResource{.device = device, .clone = clone, .format = format})
+            .second) {
+      resource_upgrade.count.fetch_add(1u, std::memory_order_relaxed);
+      return;
+    }
+  }
+  device->destroy_resource(clone);
+}
+
+void OnDestroyResource(reshade::api::device* device, reshade::api::resource resource) {
+  if (in_internal_resource_op || resource_upgrade.count.load(std::memory_order_relaxed) == 0u || resource.handle == 0u)
+    return;
+  reshade::api::resource clone = {0u};
+  {
+    const std::unique_lock lock(resource_upgrade.mutex);
+    const auto it = resource_upgrade.resources.find(resource.handle);
+    if (it == resource_upgrade.resources.end() || it->second.device != device) return;
+    clone = it->second.clone;
+    resource_upgrade.resources.erase(it);
+    resource_upgrade.count.fetch_sub(1u, std::memory_order_relaxed);
+  }
+  const InternalResourceScope guard;
+  device->destroy_resource(clone);
+}
+
+void OnInitResourceView(reshade::api::device* device, reshade::api::resource resource,
+                        reshade::api::resource_usage usage, const reshade::api::resource_view_desc& desc,
+                        reshade::api::resource_view view) {
+  if (in_internal_resource_op || resource_upgrade.count.load(std::memory_order_relaxed) == 0u || resource.handle == 0u
+      || view.handle == 0u || device->get_api() != reshade::api::device_api::d3d12)
+    return;
+  if ((usage != reshade::api::resource_usage::render_target && usage != reshade::api::resource_usage::shader_resource
+       && usage != reshade::api::resource_usage::unordered_access)
+      || (desc.type != reshade::api::resource_view_type::texture_2d
+          && desc.type != reshade::api::resource_view_type::unknown))
+    return;
+  reshade::api::resource clone = {0u};
+  auto clone_desc = desc;
+  {
+    const std::shared_lock lock(resource_upgrade.mutex);
+    const auto it = resource_upgrade.resources.find(resource.handle);
+    if (it == resource_upgrade.resources.end() || it->second.device != device) return;
+    clone = it->second.clone;
+    clone_desc.format = it->second.format;
+  }
+  if (clone_desc.type == reshade::api::resource_view_type::unknown) {
+    clone_desc.type = reshade::api::resource_view_type::texture_2d;
+    clone_desc.texture.first_level = 0u;
+    clone_desc.texture.level_count = (usage == reshade::api::resource_usage::unordered_access ? 1u : UINT32_MAX);
+    clone_desc.texture.first_layer = 0u;
+    clone_desc.texture.layer_count = 1u;
+  }
+  const InternalResourceScope guard;
+  reshade::api::resource_view clone_view = {0u};
+  if (!device->create_resource_view(clone, usage, clone_desc, &clone_view)) return;
+  const auto heap_type =
+      (usage == reshade::api::resource_usage::render_target ? D3D12_DESCRIPTOR_HEAP_TYPE_RTV
+                                                            : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+  reinterpret_cast<ID3D12Device*>(device->get_native())
+      ->CopyDescriptorsSimple(1u, {static_cast<SIZE_T>(view.handle)}, {static_cast<SIZE_T>(clone_view.handle)},
+                              heap_type);
+  device->destroy_resource_view(clone_view);
+}
+
+bool OnCopyResource(reshade::api::command_list* cmd_list, reshade::api::resource source, reshade::api::resource dest) {
+  if (in_internal_resource_op || resource_upgrade.count.load(std::memory_order_relaxed) == 0u) return false;
+  reshade::api::resource source_clone = {0u};
+  reshade::api::resource dest_clone = {0u};
+  {
+    const std::shared_lock lock(resource_upgrade.mutex);
+    const auto src = resource_upgrade.resources.find(source.handle);
+    const auto dst = resource_upgrade.resources.find(dest.handle);
+    if (src == resource_upgrade.resources.end() || dst == resource_upgrade.resources.end()
+        || src->second.device != cmd_list->get_device() || dst->second.device != cmd_list->get_device())
+      return false;
+    source_clone = src->second.clone;
+    dest_clone = dst->second.clone;
+  }
+  const InternalResourceScope guard;
+  cmd_list->copy_resource(source_clone, dest_clone);
+  return true;
+}
+
+bool OnCopyTextureRegion(reshade::api::command_list* cmd_list, reshade::api::resource source,
+                         uint32_t source_subresource, const reshade::api::subresource_box* source_box,
+                         reshade::api::resource dest, uint32_t dest_subresource,
+                         const reshade::api::subresource_box* dest_box, reshade::api::filter_mode filter) {
+  if (in_internal_resource_op || resource_upgrade.count.load(std::memory_order_relaxed) == 0u) return false;
+  reshade::api::resource source_clone = {0u};
+  reshade::api::resource dest_clone = {0u};
+  {
+    const std::shared_lock lock(resource_upgrade.mutex);
+    const auto src = resource_upgrade.resources.find(source.handle);
+    const auto dst = resource_upgrade.resources.find(dest.handle);
+    if (src == resource_upgrade.resources.end() || dst == resource_upgrade.resources.end()
+        || src->second.device != cmd_list->get_device() || dst->second.device != cmd_list->get_device())
+      return false;
+    source_clone = src->second.clone;
+    dest_clone = dst->second.clone;
+  }
+  const InternalResourceScope guard;
+  cmd_list->copy_texture_region(source_clone, source_subresource, source_box, dest_clone, dest_subresource, dest_box,
+                                filter);
+  return true;
 }
 
 void OnInitSwapchain(reshade::api::swapchain* swapchain, bool) {
+  const auto back_buffer = swapchain->get_current_back_buffer();
+  if (back_buffer.handle != 0u) {
+    const auto desc = swapchain->get_device()->get_resource_desc(back_buffer);
+    resource_upgrade.width.store(desc.texture.width, std::memory_order_relaxed);
+    resource_upgrade.height.store(desc.texture.height, std::memory_order_relaxed);
+  }
   shader_injection.hdr_output = swapchain->get_color_space() == reshade::api::color_space::hdr10_st2084 ? 1.f : 0.f;
   detected_peak_nits = renodx::utils::swapchain::GetPeakNits(swapchain);
   shader_injection.peak_white_nits = peak_setting->parse(peak_setting->GetValue());
@@ -449,13 +612,22 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::mods::shader::expected_constant_buffer_index = 13;
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
-      renodx::utils::resource::upgrade::use_resource_cloning_dx12_only = true;
-      renodx::utils::resource::upgrade::Use(DLL_PROCESS_ATTACH);
       reshade::register_event<reshade::addon_event::init_device>(OnInitDevice);
+      reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
+      reshade::register_event<reshade::addon_event::init_resource>(OnInitResource);
+      reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
+      reshade::register_event<reshade::addon_event::init_resource_view>(OnInitResourceView);
+      reshade::register_event<reshade::addon_event::copy_resource>(OnCopyResource);
+      reshade::register_event<reshade::addon_event::copy_texture_region>(OnCopyTextureRegion);
       break;
     case DLL_PROCESS_DETACH:
       reshade::unregister_event<reshade::addon_event::init_device>(OnInitDevice);
-      renodx::utils::resource::upgrade::Use(DLL_PROCESS_DETACH);
+      reshade::unregister_event<reshade::addon_event::copy_texture_region>(OnCopyTextureRegion);
+      reshade::unregister_event<reshade::addon_event::copy_resource>(OnCopyResource);
+      reshade::unregister_event<reshade::addon_event::init_resource_view>(OnInitResourceView);
+      reshade::unregister_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
+      reshade::unregister_event<reshade::addon_event::init_resource>(OnInitResource);
+      reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
       reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       if (lpv_reserved == nullptr) {
