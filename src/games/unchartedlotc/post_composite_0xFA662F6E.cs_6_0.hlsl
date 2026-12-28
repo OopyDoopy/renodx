@@ -920,13 +920,7 @@ void main(
   if (shader_injection.hdr_output != 0.f && shader_injection.tone_map_type != 0.f) {
     const float peak = shader_injection.peak_white_nits / shader_injection.diffuse_white_nits;
     output_color = renodx::color::gamma::DecodeSafe(output_color, 2.2f);
-    if (shader_injection.tone_map_type == 1.f) {
-      // Reach display white four shoulder ranges above the anchor.
-      output_color = VanillaPlusShoulder(output_color, peak, 0.4f, 1.f, 0.25f);
-    } else {
-      // Prism already applied its shoulder. Bound only excursions from grain and tint.
-      output_color = min(output_color, peak);
-    }
+    output_color = min(output_color, peak);
     output_color *= shader_injection.diffuse_white_nits / shader_injection.graphics_white_nits;
     output_color = renodx::color::gamma::EncodeSafe(output_color, 2.2f);
   }
