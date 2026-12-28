@@ -17,15 +17,15 @@
 #define SCENE_GRADE_LUT_SCALING  shader_injection.scene_grade_lut_scaling
 
 #define RENODX_TONE_MAP_EXPOSURE   shader_injection.tone_map_exposure
-#define RENODX_TONE_MAP_HIGHLIGHTS shader_injection.tone_map_highlights
-#define RENODX_TONE_MAP_SHADOWS    shader_injection.tone_map_shadows
+#define RENODX_TONE_MAP_HIGHLIGHT_INTENSITY shader_injection.tone_map_highlight_intensity
+#define RENODX_TONE_MAP_SHADOW_BRIGHTNESS    shader_injection.tone_map_shadow_brightness
 #define RENODX_TONE_MAP_CONTRAST   shader_injection.tone_map_contrast
 #define RENODX_TONE_MAP_SATURATION shader_injection.tone_map_saturation
 #define RENODX_TONE_MAP_HIGHLIGHT_SATURATION shader_injection.tone_map_highlight_saturation
-#define RENODX_TONE_MAP_BLOWOUT    shader_injection.tone_map_blowout
-#define RENODX_TONE_MAP_FLARE      shader_injection.tone_map_flare
-#define RENODX_TONE_MAP_HIGHLIGHT_CONTRAST shader_injection.tone_map_highlight_contrast
-#define RENODX_TONE_MAP_SHADOW_CONTRAST shader_injection.tone_map_shadow_contrast
+#define RENODX_TONE_MAP_ATTENUATION    shader_injection.tone_map_attenuation
+#define RENODX_TONE_MAP_DEEP_SHADOW      shader_injection.tone_map_deep_shadow
+#define RENODX_TONE_MAP_HIGHLIGHT_DEFINITION shader_injection.tone_map_highlight_definition
+#define RENODX_TONE_MAP_SHADOW_SOFTNESS shader_injection.tone_map_shadow_softness
 #define RENODX_TONE_MAP_MID_GRAY_IN shader_injection.tone_map_mid_gray_in
 #define RENODX_TONE_MAP_MID_GRAY_OUT shader_injection.tone_map_mid_gray_out
 #define RENODX_SDR_ENCODING shader_injection.sdr_encoding
@@ -51,15 +51,15 @@ struct ShaderInjectData {
   float scene_grade_lut_scaling;
 
   float tone_map_exposure;
-  float tone_map_highlights;
-  float tone_map_shadows;
+  float tone_map_highlight_intensity;
+  float tone_map_shadow_brightness;
   float tone_map_contrast;
   float tone_map_saturation;
   float tone_map_highlight_saturation;
-  float tone_map_blowout;
-  float tone_map_flare;
-  float tone_map_highlight_contrast;
-  float tone_map_shadow_contrast;
+  float tone_map_attenuation;
+  float tone_map_deep_shadow;
+  float tone_map_highlight_definition;
+  float tone_map_shadow_softness;
   float tone_map_mid_gray_in;
   float tone_map_mid_gray_out;
 
@@ -71,18 +71,6 @@ struct ShaderInjectData {
   float is_hdr_color_space;
   float padding_0;
 
-  float prism_inset_00;
-  float prism_inset_01;
-  float prism_inset_02;
-  float prism_inset_10;
-  float prism_inset_11;
-  float prism_inset_12;
-  float prism_inset_20;
-  float prism_inset_21;
-  float prism_inset_22;
-  float prism_padding_0;
-  float prism_padding_1;
-  float prism_padding_2;
   float sdr_encoding;
 };
 

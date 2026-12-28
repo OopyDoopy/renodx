@@ -9,11 +9,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <iomanip>
+#include <cmath>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
-#include <sstream>
 
 #define DEBUG_LEVEL_0
 
@@ -32,8 +31,6 @@
 // #include "../../utils/random.hpp"
 #include "../../utils/settings.hpp"
 #include "../../utils/swapchain.hpp"
-#include "./prism/prism.hpp"
-#include "./prism/prism_ui.hpp"
 #include "./patcher/rtgi_patcher.hpp"
 #include "./guides.hpp"
 #include "./nvngx_responsivity.hpp"
@@ -42,38 +39,6 @@
 
 namespace {
 ShaderInjectData shader_injection;
-renodx::utils::prism::ResolvedConfig prism_resolved = {};
-
-float PRISM_GLOBAL_REACH = 1.f;
-float PRISM_GLOBAL_HUE = 0.f;
-float PRISM_RED_REACH = 1.f;
-float PRISM_RED_HUE = 0.f;
-float PRISM_GREEN_REACH = 1.f;
-float PRISM_GREEN_HUE = 0.f;
-float PRISM_BLUE_REACH = 1.f;
-float PRISM_BLUE_HUE = 0.f;
-float PRISM_STRENGTH = 1.f;
-float PRISM_PRIMARY_MODE = 3.f;
-float PRISM_MATRIX_SOURCE = 1.f;
-float PRISM_TEMPERATURE = 6501.7344f;
-float PRISM_TINT = 0.0031730535f;
-
-// Forza-tuned Recommended matrix: BT.2020 basis with the tuned primary
-// reaches/rotations and the existing D65-ish structural white.
-constexpr std::array<std::array<float, 4>, 3> RECOMMENDED_PRISM_MATRIX = {{
-  {{0.604203820f, 0.378966302f, 0.016829902f, 0.f}},
-  {{0.026408589f, 0.938620269f, 0.034971133f, 0.f}},
-  {{0.012595000f, 0.087343633f, 0.900061369f, 0.f}},
-}};
-
-// Recommended + Warm White: the same tuned primaries with the 5787 K
-// structural white shown in the tuning screenshot and the existing Duv tint.
-constexpr std::array<std::array<float, 4>, 3> WARM_WHITE_PRISM_MATRIX = {{
-  {{0.582662404f, 0.366362303f, 0.015178505f, 0.f}},
-  {{0.027366783f, 0.946382761f, 0.036861274f, 0.f}},
-  {{0.015750915f, 0.096747212f, 1.010492802f, 0.f}},
-}};
-
 renodx::mods::shader::CustomShaders custom_shaders = {__ALL_CUSTOM_SHADERS};
 
 const std::string build_date = __DATE__;
@@ -127,10 +92,6 @@ bool IsNvidiaRrAdditionalSettingsVisible() {
   return IsNvidiaRrVisible() && current_settings_mode >= 1.f;
 }
 
-bool IsDeveloperMenuVisible() {
-  return developer_mode_enabled != 0.f && current_settings_mode >= 2.f;
-}
-
 bool RrActive() {
   return rr_nvidia_d3d12_device.load() && rr_enable_setting != 0.f;
 }
@@ -164,114 +125,6 @@ void ApplyRrState() {
     rtgi_patcher::state.replacements_enabled = rr_running;
   }
   rtgi_patcher::Reconcile();
-}
-
-int GetPrismMatrixSource() {
-  return std::clamp(static_cast<int>(PRISM_MATRIX_SOURCE), 0, 2);
-}
-
-int GetPrismPrimaryMode() {
-  return std::clamp(static_cast<int>(PRISM_PRIMARY_MODE), 0, 5);
-}
-
-bool IsPrismCustomMode() {
-  return GetPrismPrimaryMode() == 5;
-}
-
-bool IsPrismAuthoringEnabled() {
-  return RENODX_TONE_MAP_TYPE == 1.f && GetPrismMatrixSource() == 0;
-}
-
-renodx::utils::prism::Gamut GetPrismGamut() {
-  switch (GetPrismPrimaryMode()) {
-    case 0: return renodx::utils::prism::Gamut::BT709;
-    case 1: return renodx::utils::prism::Gamut::DCI_P3;
-    case 2: return renodx::utils::prism::Gamut::BT2020;
-    case 3: return renodx::utils::prism::Gamut::AP1;
-    case 4: return renodx::utils::prism::Gamut::LMS_BT709_WHITE;
-    case 5: return renodx::utils::prism::Gamut::BT2020;
-    default: return renodx::utils::prism::Gamut::AP1;
-  }
-}
-
-std::string FormatPrismMatrix() {
-  std::ostringstream message;
-  message << std::fixed << std::setprecision(9);
-
-  const auto* matrix = &prism_resolved.inset_rows;
-  if (GetPrismMatrixSource() == 1) {
-    matrix = &RECOMMENDED_PRISM_MATRIX;
-  } else if (GetPrismMatrixSource() == 2) {
-    matrix = &WARM_WHITE_PRISM_MATRIX;
-  }
-
-  for (const auto& row : *matrix) {
-    message << "  ["
-            << row[0] << ", "
-            << row[1] << ", "
-            << row[2] << "]\n";
-  }
-  return message.str();
-}
-
-void ResolvePrismInjection() {
-  const int matrix_source = GetPrismMatrixSource();
-  const std::array<std::array<float, 4>, 3>* matrix = &RECOMMENDED_PRISM_MATRIX;
-  if (matrix_source == 0) {
-    auto config = renodx::utils::prism::AuthoringConfig{};
-    const auto gamut = IsPrismCustomMode()
-                           ? renodx::utils::prism::Gamut::BT2020
-                           : GetPrismGamut();
-    config.gamut = gamut;
-    if (IsPrismCustomMode()) {
-      config.allow_primary_extrapolation = true;
-      config.temperature_kelvin = PRISM_TEMPERATURE;
-      config.tint_duv = PRISM_TINT;
-      config.strength = PRISM_STRENGTH;
-      config.global_reach = PRISM_GLOBAL_REACH;
-      config.global_hue_degrees = PRISM_GLOBAL_HUE;
-      config.red_reach = PRISM_RED_REACH;
-      config.red_hue_degrees = PRISM_RED_HUE;
-      config.green_reach = PRISM_GREEN_REACH;
-      config.green_hue_degrees = PRISM_GREEN_HUE;
-      config.blue_reach = PRISM_BLUE_REACH;
-      config.blue_hue_degrees = PRISM_BLUE_HUE;
-    } else {
-      auto white_xy = renodx::utils::prism::WhitePreset::D65;
-      if (gamut == renodx::utils::prism::Gamut::AP1) {
-        white_xy = renodx::utils::prism::WhitePreset::D60;
-      } else if (gamut == renodx::utils::prism::Gamut::DCI_P3) {
-        white_xy = renodx::utils::prism::WhitePreset::DCI;
-      }
-      const auto preset_white = renodx::utils::prism::TemperatureTintFromXY(
-          static_cast<float>(white_xy[0]),
-          static_cast<float>(white_xy[1]));
-      config.temperature_kelvin = preset_white.kelvin;
-      config.tint_duv = preset_white.tint_duv;
-    }
-
-    prism_resolved = renodx::utils::prism::Resolve(config);
-    matrix = &prism_resolved.inset_rows;
-  } else if (matrix_source == 2) {
-    matrix = &WARM_WHITE_PRISM_MATRIX;
-  }
-
-  const auto& selected_matrix = *matrix;
-  shader_injection.prism_inset_00 = selected_matrix[0][0];
-  shader_injection.prism_inset_01 = selected_matrix[0][1];
-  shader_injection.prism_inset_02 = selected_matrix[0][2];
-  shader_injection.prism_inset_10 = selected_matrix[1][0];
-  shader_injection.prism_inset_11 = selected_matrix[1][1];
-  shader_injection.prism_inset_12 = selected_matrix[1][2];
-  shader_injection.prism_inset_20 = selected_matrix[2][0];
-  shader_injection.prism_inset_21 = selected_matrix[2][1];
-  shader_injection.prism_inset_22 = selected_matrix[2][2];
-}
-
-void OnPrismSettingChange(float previous_value, float current_value) {
-  (void)previous_value;
-  (void)current_value;
-  ResolvePrismInjection();
 }
 
 renodx::utils::settings::Setting* peak_white_nits_setting = nullptr;
@@ -398,248 +251,16 @@ renodx::utils::settings::Settings settings = {
     //     //.is_visible = []() { return current_settings_mode >= 1.f; },
     // },
   new renodx::utils::settings::Setting{
-    .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
-    .label = "Primary Matrix",
-    .section = "Prism Primaries",
-    .tooltip = "Selects the hand-tuned color space used by the Prism tonemapper. Warm White will blowout to a slightly more yellowish tone.",
-    .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f; },
-    .on_draw = []() {
-      bool changed = false;
-      if (RENODX_TONE_MAP_TYPE == 1.f && GetPrismMatrixSource() == 0) {
-        renodx::utils::settings::UpdateSetting("PrismMatrixSource", 1.f);
-        changed = true;
-      }
-      int selected_source = GetPrismMatrixSource() == 2 ? 1 : 0;
-      const char* const labels[] = {
-          "Recommended",
-          "Recommended + Warm White",
-      };
-      changed |= ImGui::SliderInt(
-          "Primary Matrix",
-          &selected_source,
-          0,
-          1,
-          labels[selected_source],
-          ImGuiSliderFlags_NoInput);
-      if (changed) {
-        renodx::utils::settings::UpdateSetting(
-            "PrismMatrixSource",
-            static_cast<float>(selected_source + 1));
-        ResolvePrismInjection();
-      }
-      return changed;
-    },
-    .is_visible = []() {
-      return current_settings_mode == 1.f;
-    },
-  },
-  new renodx::utils::settings::Setting{
-    .key = "PrismMatrixSource",
-    .binding = &PRISM_MATRIX_SOURCE,
-    .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-    .default_value = 1.f,
-    .label = "Primary Matrix",
-    .section = "Prism Primaries",
-    .tooltip = "Selects between Prism's CPU-resolved controls, the Forza-tuned recommended matrix, and its 5787 K warm-white variant.",
-    .labels = {"Prism Controls", "Recommended", "Recommended + Warm White"},
-    .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f; },
-    .on_change_value = &OnPrismSettingChange,
-    .is_visible = []() { return IsDeveloperMenuVisible(); },
-  },
-  new renodx::utils::settings::Setting{
-    .key = "PrismPrimaryMode",
-    .binding = &PRISM_PRIMARY_MODE,
-    .value_type = renodx::utils::settings::SettingValueType::INTEGER,
-    .default_value = 3.f,
-    .label = "Primary Mode",
-    .section = "Prism Primaries",
-    .tooltip = "Selects the fixed working basis. Custom starts from BT.2020 and enables primary tuning controls.",
-    .labels = {"BT.709", "DCI-P3", "BT.2020", "AP1", "LMS", "Custom"},
-    .is_enabled = []() { return IsPrismAuthoringEnabled(); },
-    .on_change_value = &OnPrismSettingChange,
-    .is_visible = []() { return IsDeveloperMenuVisible(); },
-  },
-  new renodx::utils::settings::Setting{
-    .key = "PrismTemperature",
-    .binding = &PRISM_TEMPERATURE,
-    .default_value = 6501.7344f,
-    .label = "White Temperature",
-    .section = "Prism Primaries",
-    .tooltip = "Sets the primary-authoring white point on the Planckian locus.",
-    .min = 1667.f,
-    .max = 25000.f,
-    .format = "%.0f K",
-    .is_enabled = []() { return IsPrismAuthoringEnabled() && IsPrismCustomMode(); },
-    .on_change_value = &OnPrismSettingChange,
-    .is_visible = []() { return IsDeveloperMenuVisible(); },
-  },
-  new renodx::utils::settings::Setting{
-    .key = "PrismTint",
-    .binding = &PRISM_TINT,
-    .default_value = 0.0031730535f,
-    .label = "White Tint (Duv)",
-    .section = "Prism Primaries",
-    .tooltip = "Offsets the authoring white from the Planckian locus in CIE 1960 UCS. Positive values shift toward green.",
-    .min = -0.05f,
-    .max = 0.05f,
-    .format = "%.4f",
-    .is_enabled = []() { return IsPrismAuthoringEnabled() && IsPrismCustomMode(); },
-    .on_change_value = &OnPrismSettingChange,
-    .is_visible = []() { return IsDeveloperMenuVisible(); },
-  },
-  new renodx::utils::settings::Setting{
-    .key = "PrismStrength",
-    .binding = &PRISM_STRENGTH,
-    .default_value = 100.f,
-    .label = "Primary Strength",
-    .section = "Prism Primaries",
-    .tooltip = "Scales all authored reach and hue changes. Zero restores the selected gamut's canonical primaries.",
+    .key = "ColorGradeAttenuation",
+    .binding = &RENODX_TONE_MAP_ATTENUATION,
+    .default_value = 25.f,
+    .label = "Attenuation",
+    .section = "Tone Mapping",
+    .tooltip = "Controls highlight desaturation / inset strength.",
     .max = 100.f,
-    .format = "%.0f%%",
-    .is_enabled = []() { return IsPrismAuthoringEnabled() && IsPrismCustomMode(); },
+    .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f; },
     .parse = [](float value) { return value * 0.01f; },
-    .on_change_value = &OnPrismSettingChange,
-    .is_visible = []() { return IsDeveloperMenuVisible(); },
-  },
-  new renodx::utils::settings::Setting{
-    .key = "PrismGlobalReach",
-    .binding = &PRISM_GLOBAL_REACH,
-    .default_value = 100.f,
-    .label = "Global Reach",
-    .section = "Prism Primaries",
-    .tooltip = "Scales all three RGB basis axes around the selected white. Values above 100% extrapolate the BT.2020 starting basis; effective reach is capped at 200%.",
-    .max = 200.f,
-    .format = "%.0f%%",
-    .is_enabled = []() { return IsPrismAuthoringEnabled() && IsPrismCustomMode(); },
-    .parse = [](float value) { return value * 0.01f; },
-    .on_change_value = &OnPrismSettingChange,
-    .is_visible = []() { return IsDeveloperMenuVisible(); },
-  },
-  new renodx::utils::settings::Setting{
-    .key = "PrismGlobalHue",
-    .binding = &PRISM_GLOBAL_HUE,
-    .default_value = 0.f,
-    .label = "Global Rotation",
-    .section = "Prism Primaries",
-    .tooltip = "Rotates all three primary rays coherently in CIE 1931 xy.",
-    .min = -180.f,
-    .max = 180.f,
-    .format = "%.1f°",
-    .is_enabled = []() { return IsPrismAuthoringEnabled() && IsPrismCustomMode(); },
-    .on_change_value = &OnPrismSettingChange,
-    .is_visible = []() { return IsDeveloperMenuVisible(); },
-  },
-  new renodx::utils::settings::Setting{
-    .key = "PrismRedReach",
-    .binding = &PRISM_RED_REACH,
-    .default_value = 100.f,
-    .label = "Red Reach",
-    .section = "Prism Primaries",
-    .tooltip = "Scales the R basis axis around the selected white. Values above 100% extrapolate the BT.2020 starting basis; effective reach is capped at 200%.",
-    .max = 200.f,
-    .format = "%.0f%%",
-    .is_enabled = []() { return IsPrismAuthoringEnabled() && IsPrismCustomMode(); },
-    .parse = [](float value) { return value * 0.01f; },
-    .on_change_value = &OnPrismSettingChange,
-    .is_visible = []() { return IsDeveloperMenuVisible(); },
-  },
-  new renodx::utils::settings::Setting{
-    .key = "PrismRedHue",
-    .binding = &PRISM_RED_HUE,
-    .default_value = 0.f,
-    .label = "Red Rotation",
-    .section = "Prism Primaries",
-    .tooltip = "Rotates the red primary ray in CIE 1931 xy within the safe angular limit.",
-    .min = -45.f,
-    .max = 45.f,
-    .format = "%.1f°",
-    .is_enabled = []() { return IsPrismAuthoringEnabled() && IsPrismCustomMode(); },
-    .on_change_value = &OnPrismSettingChange,
-    .is_visible = []() { return IsDeveloperMenuVisible(); },
-  },
-  new renodx::utils::settings::Setting{
-    .key = "PrismGreenReach",
-    .binding = &PRISM_GREEN_REACH,
-    .default_value = 100.f,
-    .label = "Green Reach",
-    .section = "Prism Primaries",
-    .tooltip = "Scales the G basis axis around the selected white. Values above 100% extrapolate the BT.2020 starting basis; effective reach is capped at 200%.",
-    .max = 200.f,
-    .format = "%.0f%%",
-    .is_enabled = []() { return IsPrismAuthoringEnabled() && IsPrismCustomMode(); },
-    .parse = [](float value) { return value * 0.01f; },
-    .on_change_value = &OnPrismSettingChange,
-    .is_visible = []() { return IsDeveloperMenuVisible(); },
-  },
-  new renodx::utils::settings::Setting{
-    .key = "PrismGreenHue",
-    .binding = &PRISM_GREEN_HUE,
-    .default_value = 0.f,
-    .label = "Green Rotation",
-    .section = "Prism Primaries",
-    .tooltip = "Rotates the green primary ray in CIE 1931 xy within the safe angular limit.",
-    .min = -45.f,
-    .max = 45.f,
-    .format = "%.1f°",
-    .is_enabled = []() { return IsPrismAuthoringEnabled() && IsPrismCustomMode(); },
-    .on_change_value = &OnPrismSettingChange,
-    .is_visible = []() { return IsDeveloperMenuVisible(); },
-  },
-  new renodx::utils::settings::Setting{
-    .key = "PrismBlueReach",
-    .binding = &PRISM_BLUE_REACH,
-    .default_value = 100.f,
-    .label = "Blue Reach",
-    .section = "Prism Primaries",
-    .tooltip = "Scales the B basis axis around the selected white. Values above 100% extrapolate the BT.2020 starting basis; effective reach is capped at 200%.",
-    .max = 200.f,
-    .format = "%.0f%%",
-    .is_enabled = []() { return IsPrismAuthoringEnabled() && IsPrismCustomMode(); },
-    .parse = [](float value) { return value * 0.01f; },
-    .on_change_value = &OnPrismSettingChange,
-    .is_visible = []() { return IsDeveloperMenuVisible(); },
-  },
-  new renodx::utils::settings::Setting{
-    .key = "PrismBlueHue",
-    .binding = &PRISM_BLUE_HUE,
-    .default_value = 0.f,
-    .label = "Blue Rotation",
-    .section = "Prism Primaries",
-    .tooltip = "Rotates the blue primary ray in CIE 1931 xy within the safe angular limit.",
-    .min = -45.f,
-    .max = 45.f,
-    .format = "%.1f°",
-    .is_enabled = []() { return IsPrismAuthoringEnabled() && IsPrismCustomMode(); },
-    .on_change_value = &OnPrismSettingChange,
-    .is_visible = []() { return IsDeveloperMenuVisible(); },
-  },
-  new renodx::utils::settings::Setting{
-    .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
-    .section = "Prism Primaries",
-    .on_draw = []() {
-      ResolvePrismInjection();
-      if (GetPrismMatrixSource() == 0) {
-        renodx::utils::prism::ui::DrawCIE1931Chart(prism_resolved, GetPrismGamut());
-      } else {
-        ImGui::TextDisabled("Fixed matrix is active; Prism primary controls are bypassed.");
-      }
-      ImGui::TextUnformatted("BT.709 to Prism Matrix");
-      static std::string matrix_text;
-      matrix_text = FormatPrismMatrix();
-      ImVec2 matrix_size = ImGui::GetContentRegionAvail();
-      matrix_size.y = ImGui::GetTextLineHeightWithSpacing() * 4.f;
-      ImGui::InputTextMultiline(
-          "##PrismMatrix",
-          matrix_text.data(),
-          matrix_text.size() + 1,
-          matrix_size,
-          ImGuiInputTextFlags_ReadOnly);
-      return false;
-    },
-    .is_visible = []() {
-            return IsDeveloperMenuVisible()
-              && RENODX_TONE_MAP_TYPE == 1.f;
-    },
+    .is_visible = []() { return current_settings_mode >= 1.f; },
   },
     new renodx::utils::settings::Setting{
         .key = "SceneGradeLUTStrength",
@@ -673,28 +294,28 @@ renodx::utils::settings::Settings settings = {
         .section = "Color Grading",
         .max = 2.f,
         .format = "%.2f",
-        .is_enabled = []() { return RENODX_TONE_MAP_TYPE != 0; },
+        .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f; },
         .is_visible = []() { return current_settings_mode >= 1.f; },
     },
     new renodx::utils::settings::Setting{
         .key = "ColorGradeHighlights",
-        .binding = &RENODX_TONE_MAP_HIGHLIGHTS,
+        .binding = &RENODX_TONE_MAP_HIGHLIGHT_INTENSITY,
         .default_value = 50.f,
-        .label = "Highlights",
+        .label = "Highlight Intensity",
         .section = "Color Grading",
         .max = 100.f,
-        .is_enabled = []() { return RENODX_TONE_MAP_TYPE != 0; },
+        .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f; },
         .parse = [](float value) { return value * 0.02f; },
         .is_visible = []() { return current_settings_mode >= 1.f; },
     },
     new renodx::utils::settings::Setting{
-        .key = "ColorGradeShadows",
-        .binding = &RENODX_TONE_MAP_SHADOWS,
+        .key = "ColorGradeHighlightContrast",
+        .binding = &RENODX_TONE_MAP_HIGHLIGHT_DEFINITION,
         .default_value = 50.f,
-        .label = "Shadows",
+        .label = "Highlight Definition",
         .section = "Color Grading",
         .max = 100.f,
-        .is_enabled = []() { return RENODX_TONE_MAP_TYPE != 0; },
+        .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f; },
         .parse = [](float value) { return value * 0.02f; },
         .is_visible = []() { return current_settings_mode >= 1.f; },
     },
@@ -710,30 +331,39 @@ renodx::utils::settings::Settings settings = {
         .parse = [](float value) { return value * 0.02f; },
         .is_visible = []() { return current_settings_mode >= 1.f; },
     },
-      new renodx::utils::settings::Setting{
-        .key = "ColorGradeHighlightContrast",
-        .binding = &RENODX_TONE_MAP_HIGHLIGHT_CONTRAST,
-        .default_value = 50.f,
-        .label = "Highlight Contrast",
-        .section = "Color Grading",
-        .tooltip = "Controls contrast above the tonal anchor.",
-        .max = 100.f,
-        .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f; },
-        .parse = [](float value) { return value * 0.02f; },
-        .is_visible = []() { return current_settings_mode >= 1.f; },
-      },
-      new renodx::utils::settings::Setting{
+    new renodx::utils::settings::Setting{
         .key = "ColorGradeShadowContrast",
-        .binding = &RENODX_TONE_MAP_SHADOW_CONTRAST,
+        .binding = &RENODX_TONE_MAP_SHADOW_SOFTNESS,
         .default_value = 50.f,
-        .label = "Shadow Contrast",
+        .label = "Shadow Softness",
         .section = "Color Grading",
-        .tooltip = "Controls contrast below the tonal anchor.",
         .max = 100.f,
         .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f; },
         .parse = [](float value) { return value * 0.02f; },
         .is_visible = []() { return current_settings_mode >= 1.f; },
-      },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "ColorGradeShadows",
+        .binding = &RENODX_TONE_MAP_SHADOW_BRIGHTNESS,
+        .default_value = 50.f,
+        .label = "Shadow Brightness",
+        .section = "Color Grading",
+        .max = 100.f,
+        .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f; },
+        .parse = [](float value) { return value * 0.02f; },
+        .is_visible = []() { return current_settings_mode >= 1.f; },
+    },
+    new renodx::utils::settings::Setting{
+        .key = "ColorGradeFlare",
+        .binding = &RENODX_TONE_MAP_DEEP_SHADOW,
+        .default_value = 0.f,
+        .label = "Deep Shadow",
+        .section = "Color Grading",
+        .max = 100.f,
+        .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f; },
+        .parse = [](float value) { return std::pow(std::clamp(value * 0.01f, 0.f, 1.f), 5.f); },
+        .is_visible = []() { return current_settings_mode >= 1.f; },
+    },
     new renodx::utils::settings::Setting{
         .key = "ColorGradeSaturation",
         .binding = &RENODX_TONE_MAP_SATURATION,
@@ -741,7 +371,7 @@ renodx::utils::settings::Settings settings = {
         .label = "Saturation",
         .section = "Color Grading",
         .max = 100.f,
-        .is_enabled = []() { return RENODX_TONE_MAP_TYPE != 0; },
+        .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f; },
         .parse = [](float value) { return value * 0.02f; },
         .is_visible = []() { return current_settings_mode >= 1.f; },
     },
@@ -751,35 +381,9 @@ renodx::utils::settings::Settings settings = {
         .default_value = 50.f,
         .label = "Highlight Saturation",
         .section = "Color Grading",
-        .tooltip = "Adds or removes color saturation in highlights.",
         .max = 100.f,
-        .is_enabled = []() { return RENODX_TONE_MAP_TYPE != 0.f; },
+        .is_enabled = []() { return RENODX_TONE_MAP_TYPE == 1.f; },
         .parse = [](float value) { return value * 0.02f; },
-        .is_visible = []() { return current_settings_mode >= 1.f; },
-    },
-    new renodx::utils::settings::Setting{
-        .key = "ColorGradeBlowout",
-        .binding = &RENODX_TONE_MAP_BLOWOUT,
-        .default_value = 0.f,
-        .label = "Blowout",
-        .section = "Color Grading",
-        .tooltip = "Adds highlight desaturation due to overexposure.",
-        .max = 100.f,
-        .is_enabled = []() { return RENODX_TONE_MAP_TYPE != 0.f; },
-        .parse = [](float value) { return value * 0.01f; },
-        .is_visible = []() { return current_settings_mode >= 1.f; },
-    },
-
-    new renodx::utils::settings::Setting{
-        .key = "ColorGradeFlare",
-        .binding = &RENODX_TONE_MAP_FLARE,
-        .default_value = 0.f,
-        .label = "Flare",
-        .section = "Color Grading",
-        .tooltip = "Flare/Glare Compensation",
-        .max = 100.f,
-        .is_enabled = []() { return RENODX_TONE_MAP_TYPE != 0.f; },
-        .parse = [](float value) { return value * 0.0001f; },
         .is_visible = []() { return current_settings_mode >= 1.f; },
     },
     new renodx::utils::settings::Setting{
@@ -1073,19 +677,8 @@ void OnPresetOff() {
       {"ToneMapCurve", 0.f},
       {"RrEnable", 0.f},
       {"SDRLUTEncoding", 1.f},
-      {"PrismMatrixSource", 0.f},
-      {"PrismPrimaryMode", 3.f},
-      {"PrismTemperature", 6501.7344f},
-      {"PrismTint", 0.0031730535f},
-      {"PrismStrength", 100.f},
-      {"PrismGlobalReach", 100.f},
-      {"PrismGlobalHue", 0.f},
-      {"PrismRedReach", 100.f},
-      {"PrismRedHue", 0.f},
-      {"PrismGreenReach", 100.f},
-      {"PrismGreenHue", 0.f},
-      {"PrismBlueReach", 100.f},
-      {"PrismBlueHue", 0.f},
+
+      {"ColorGradeAttenuation", 25.f},
       {"SceneGradeLUTStrength", 100.f},
       {"SceneGradeLUTScaling", 100.f},
       {"ColorGradeExposure", 1.f},
@@ -1096,7 +689,6 @@ void OnPresetOff() {
       {"ColorGradeShadowContrast", 50.f},
       {"ColorGradeSaturation", 50.f},
       {"ColorGradeHighlightSaturation", 50.f},
-      {"ColorGradeBlowout", 0.f},
       {"ColorGradeFlare", 0.f},
       {"FxFilmGrainType", 0.f},
       {"FxFilmGrain", 100.f},
@@ -1298,9 +890,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::mods::shader::expected_constant_buffer_index = 13;
       renodx::mods::shader::expected_constant_buffer_space = 50;
 
-      renodx::utils::settings::on_preset_changed_callbacks.emplace_back(&ResolvePrismInjection);
       renodx::utils::settings::on_preset_changed_callbacks.emplace_back(&ApplyRrState);
-      ResolvePrismInjection();
 
       break;
     case DLL_PROCESS_DETACH:

@@ -1,6 +1,6 @@
 #include "./LUTbuilder.hlsli"
 #include "../common.hlsl"
-#include "../prism/prism.hlsl"
+#include "../prism.hlsl"
 
 cbuffer _22_24 : register(b0, space0) {
   float4 _24_m0[25] : packoffset(c0);
@@ -140,30 +140,29 @@ void comp_main() {
 
   if (RENODX_TONE_MAP_TYPE == 1.f) {
     float tone_map_exposure = RENODX_TONE_MAP_EXPOSURE;
-    float tone_map_highlights = RENODX_TONE_MAP_HIGHLIGHTS;
-    float tone_map_shadows = RENODX_TONE_MAP_SHADOWS;
+    float tone_map_highlight_intensity = RENODX_TONE_MAP_HIGHLIGHT_INTENSITY;
+    float tone_map_shadow_brightness = RENODX_TONE_MAP_SHADOW_BRIGHTNESS;
     float tone_map_contrast = RENODX_TONE_MAP_CONTRAST;
     float tone_map_saturation = RENODX_TONE_MAP_SATURATION;
     float tone_map_highlight_saturation = RENODX_TONE_MAP_HIGHLIGHT_SATURATION;
-    float tone_map_highlight_contrast = RENODX_TONE_MAP_HIGHLIGHT_CONTRAST;
-    float tone_map_shadow_contrast = RENODX_TONE_MAP_SHADOW_CONTRAST;
-    float tone_map_blowout = RENODX_TONE_MAP_BLOWOUT;
-    float tone_map_flare = RENODX_TONE_MAP_FLARE;
+    float tone_map_highlight_definition = RENODX_TONE_MAP_HIGHLIGHT_DEFINITION;
+    float tone_map_shadow_softness = RENODX_TONE_MAP_SHADOW_SOFTNESS;
+    float tone_map_attenuation = RENODX_TONE_MAP_ATTENUATION;
+    float tone_map_deep_shadow = RENODX_TONE_MAP_DEEP_SHADOW;
     float grade_anchor_in = RENODX_TONE_MAP_MID_GRAY_IN;
     float grade_anchor_out = RENODX_TONE_MAP_MID_GRAY_OUT;
 
     if (CUSTOM_TONE_MAP_CURVE == 0) {
-      // Recommended: retain the neutral slider values, with the requested
-      // Forza-specific contrast and flare adjustments.
       tone_map_contrast = 1.2f * RENODX_TONE_MAP_CONTRAST;
-      tone_map_highlight_contrast = 1.1f;
-      tone_map_flare = 0.002f + RENODX_TONE_MAP_FLARE;
+      tone_map_highlight_definition = 1.05f * RENODX_TONE_MAP_HIGHLIGHT_DEFINITION;
+      tone_map_deep_shadow = 0.002f + RENODX_TONE_MAP_DEEP_SHADOW;
       grade_anchor_in = 0.18f;
       grade_anchor_out = 0.15f;
     } else if (CUSTOM_TONE_MAP_CURVE == 1) {
       tone_map_exposure *= 0.70f;
       tone_map_contrast *= 1.12f;
-      tone_map_flare += 0.0005f;
+      tone_map_highlight_definition *= 0.98f;
+      tone_map_deep_shadow += 0.0005f;
       grade_anchor_in = 0.18f;
       grade_anchor_out = 0.18f;
     }
@@ -182,99 +181,38 @@ void comp_main() {
     const float hdr_anchor_out = min(grade_anchor_out, hdr_peak - 0.0001f);
     const float sdr_anchor_out = min(grade_anchor_out, 0.9999f);
 
-    const float3x3 prism_inset_matrix = renodx::tonemap::prism::MatrixFromRows(
-      float4(shader_injection.prism_inset_00, shader_injection.prism_inset_01, shader_injection.prism_inset_02, 0.f),
-      float4(shader_injection.prism_inset_10, shader_injection.prism_inset_11, shader_injection.prism_inset_12, 0.f),
-      float4(shader_injection.prism_inset_20, shader_injection.prism_inset_21, shader_injection.prism_inset_22, 0.f));
-    const float3x3 prism_outset_matrix = InvertMatrix(prism_inset_matrix);
-    const float3x3 bt709_to_lms_matrix = float3x3(
-      0.289605767f, 0.697246671f, 0.0763712823f,
-      0.0901837572f, 0.707349002f, 0.112203151f,
-      0.0155287404f, 0.0536093079f, 0.509797812f);
-    const float3x3 lms_to_bt709_matrix = float3x3(
-      4.9676199f, -4.92237949f, 0.339199185f,
-      -0.619682908f, 2.05175066f, -0.358743995f,
-      -0.0861520022f, -0.0658193827f, 1.98895442f);
-    const float3x3 prism_working_to_lms_matrix =
-      mul(bt709_to_lms_matrix, prism_outset_matrix);
-    const float3x3 prism_lms_to_working_matrix =
-      mul(prism_inset_matrix, lms_to_bt709_matrix);
-    const float3 prism_yf_weights = mul(
-      float3(0.231212795f, 0.727417529f, 0.0917715654f),
-      prism_outset_matrix);
-    const float3 prism_yf_neutral_axis = 1.f.xxx;
-    const float prism_yf_neutral_axis_yf_rcp = rcp(max(
-      dot(prism_yf_neutral_axis, prism_yf_weights),
-      renodx::math::FLT_MIN));
-
     const float3 prism_input = working_color * tone_map_exposure;
     const renodx::tonemap::prism::Config prism_hdr_config =
       renodx::tonemap::prism::config::CreateResolved(
-        hdr_peak.xxx,
-        RENODX_DIFFUSE_WHITE_NITS,
+        hdr_peak,
         grade_anchor_in.xxx,
         hdr_anchor_out.xxx,
-        prism_inset_matrix,
-        prism_outset_matrix,
-        prism_yf_weights,
-        prism_yf_neutral_axis,
-        prism_yf_neutral_axis_yf_rcp,
-        prism_working_to_lms_matrix,
-        prism_lms_to_working_matrix,
-        1.5f,
-        renodx::tonemap::prism::CONTRAST_FUNCTION_ANCHORED,
-        tone_map_highlights,
-        tone_map_shadows,
-        tone_map_contrast,
-        tone_map_saturation,
-        tone_map_highlight_saturation,
-        tone_map_blowout,
-        tone_map_flare,
-        tone_map_highlight_contrast,
-        tone_map_shadow_contrast,
-        renodx::tonemap::prism::CHROMA_SPACE_PRISM,
-        renodx::tonemap::prism::CHROMA_SPACE_PRISM,
-        renodx::tonemap::prism::CHROMA_SPACE_PRISM);
-
+        PRISM_DEFAULT_INSET_LOW, PRISM_DEFAULT_INSET_MID, PRISM_DEFAULT_INSET_HIGH,
+        1.5f, renodx::tonemap::prism::CONTRAST_FUNCTION_POW,
+        tone_map_highlight_intensity, tone_map_shadow_brightness, tone_map_contrast,
+        tone_map_saturation, tone_map_highlight_saturation, tone_map_attenuation,
+        tone_map_deep_shadow, tone_map_highlight_definition, tone_map_shadow_softness,
+        100.f, renodx::tonemap::prism::SHOUDER_CINFINITY_ROLLOFF,
+        renodx::tonemap::prism::GAMUT_TARGET_P3, true,
+        renodx::tonemap::prism::INPUT_GAMUT_BT709);
     const renodx::tonemap::prism::Config prism_sdr_config =
       renodx::tonemap::prism::config::CreateResolved(
-        1.f.xxx,
-        RENODX_DIFFUSE_WHITE_NITS,
+        1.f,
         grade_anchor_in.xxx,
         sdr_anchor_out.xxx,
-        prism_inset_matrix,
-        prism_outset_matrix,
-        prism_yf_weights,
-        prism_yf_neutral_axis,
-        prism_yf_neutral_axis_yf_rcp,
-        prism_working_to_lms_matrix,
-        prism_lms_to_working_matrix,
-        1.5f,
-        renodx::tonemap::prism::CONTRAST_FUNCTION_ANCHORED,
-        tone_map_highlights,
-        tone_map_shadows,
-        tone_map_contrast,
-        tone_map_saturation,
-        tone_map_highlight_saturation,
-        tone_map_blowout,
-        tone_map_flare,
-        tone_map_highlight_contrast,
-        tone_map_shadow_contrast,
-        renodx::tonemap::prism::CHROMA_SPACE_PRISM,
-        renodx::tonemap::prism::CHROMA_SPACE_PRISM,
-        renodx::tonemap::prism::CHROMA_SPACE_PRISM);
+        PRISM_DEFAULT_INSET_LOW, PRISM_DEFAULT_INSET_MID, PRISM_DEFAULT_INSET_HIGH,
+        1.5f, renodx::tonemap::prism::CONTRAST_FUNCTION_POW,
+        tone_map_highlight_intensity, tone_map_shadow_brightness, tone_map_contrast,
+        tone_map_saturation, tone_map_highlight_saturation, tone_map_attenuation,
+        tone_map_deep_shadow, tone_map_highlight_definition, tone_map_shadow_softness,
+        100.f, renodx::tonemap::prism::SHOUDER_CINFINITY_ROLLOFF,
+        renodx::tonemap::prism::GAMUT_TARGET_BT709, true,
+        renodx::tonemap::prism::INPUT_GAMUT_BT709);
 
     float3 working_color_hdr =
         renodx::tonemap::prism::BT709(prism_input, prism_hdr_config);
     float3 working_color_sdr =
         renodx::tonemap::prism::BT709(prism_input, prism_sdr_config);
-
-    working_color_hdr = renodx::color::bt709::from::BT2020(
-        renodx::color::gamut::GamutCompressBT2020(
-            renodx::color::bt2020::from::BT709(working_color_hdr)
-      )
-    );
-    working_color_sdr = renodx::color::gamut::GamutCompressBT709(working_color_sdr);
 
     SDR_Output[gl_GlobalInvocationID] = float4(working_color_sdr, 0.0f);
     HDR_Output[gl_GlobalInvocationID] = float4(working_color_hdr, 0.0f);
