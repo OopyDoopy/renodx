@@ -97,6 +97,19 @@ constexpr uint32_t kRrPresetValues[3] = {
 };
 
 constexpr uint32_t kGiMissLimit = 8;
+constexpr uint64_t kRrEvalFreshMs = 1000;
+constexpr uint64_t kRrNotRunningGraceMs = 3000;
+
+enum class RrStatus {
+  WAITING,
+  RUNNING,
+  NOT_RUNNING,
+  NO_DLSS,
+};
+std::atomic<RrStatus> rr_status{RrStatus::WAITING};
+uint64_t rr_not_running_since_ms = 0;
+bool warned_rr_not_running = false;
+
 struct TierDetection {
   std::atomic<bool> bound{false};
   bool active = false;
@@ -135,10 +148,8 @@ void PinModule() {
 
 void ApplyRrState() {
   const bool active = RrActive();
-  const bool bypass_high = active && high_gi.active;
-  const bool bypass_medium = active && medium_gi.active;
-  // Keep kFeatureDLSS_RR requested at slInit so Streamline maps sl.dlss_d for
-  // mid-session toggles; no NGX DLSS-D instance is created while redirect is off.
+  const bool rr_effective = active && !sl_rr::GetRrTrip();
+  const bool rr_running = rr_effective && rr_status.load() == RrStatus::RUNNING;
   sl_rr::SetRuntimeLoad(active);
   sl_rr::SetRrRedirect(active);
   responsivity::enabled.store(active);
@@ -146,11 +157,11 @@ void ApplyRrState() {
   if (!responsivity::GetAuto()) {
     responsivity::value.store(rr_responsivity_setting);
   }
-  guides::enabled.store(active);
+  guides::enabled.store(rr_effective);
+  guides::raw_rtgi_enabled.store(rr_running);
   {
     std::unique_lock lock(rtgi_patcher::state.mutex);
-    rtgi_patcher::state.enabled_tier_mask = static_cast<uint8_t>(
-        (bypass_high ? rtgi_patcher::HIGH_TIER_MASK : 0u) | (bypass_medium ? rtgi_patcher::MEDIUM_TIER_MASK : 0u));
+    rtgi_patcher::state.replacements_enabled = rr_running;
   }
   rtgi_patcher::Reconcile();
 }
@@ -865,7 +876,7 @@ renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
       .key = "RrHighGiNotice",
       .value_type = renodx::utils::settings::SettingValueType::TEXT,
-      .label = "Ray Traced Global Illumination at Medium or High enables the raw-signal denoiser bypasses.",
+      .label = "Ray Traced Global Illumination is not at Medium or High. Ray Reconstruction works best with it on.",
       .section = "DLSS Ray Reconstruction",
       .tint = 0xE0484C,
       .is_visible = [] { return IsNvidiaRrVisible() && !high_gi.active && !medium_gi.active; },
@@ -897,6 +908,26 @@ renodx::utils::settings::Settings settings = {
       .section = "DLSS Ray Reconstruction",
       .tint = 0xE0484C,
       .is_visible = [] { return IsNvidiaRrVisible() && sl_rr::GetRrTrip(); },
+    },
+    new renodx::utils::settings::Setting{
+      .key = "RrNotRunningNotice",
+      .value_type = renodx::utils::settings::SettingValueType::TEXT,
+      .label = "Ray Reconstruction is on but not running. DLSS Super Resolution is running instead; restart the game.",
+      .section = "DLSS Ray Reconstruction",
+      .tint = 0xE0484C,
+      .is_visible = [] {
+        return IsNvidiaRrVisible() && rr_status.load() == RrStatus::NOT_RUNNING;
+      },
+    },
+    new renodx::utils::settings::Setting{
+      .key = "RrNoDlssNotice",
+      .value_type = renodx::utils::settings::SettingValueType::TEXT,
+      .label = "Ray Reconstruction needs DLSS. Turn on DLSS in the game's graphics settings.",
+      .section = "DLSS Ray Reconstruction",
+      .tint = 0xE0484C,
+      .is_visible = [] {
+        return IsNvidiaRrVisible() && rr_status.load() == RrStatus::NO_DLSS;
+      },
     },
     new renodx::utils::settings::Setting{
       .key = "RrPreset",
@@ -1108,6 +1139,9 @@ void OnDestroyRayReconstructionDevice(reshade::api::device* device) {
   sl_rr::SetRrRedirect(false);
   responsivity::enabled.store(false);
   guides::enabled.store(false);
+  guides::raw_rtgi_enabled.store(false);
+  rr_status.store(RrStatus::WAITING);
+  rr_not_running_since_ms = 0;
   high_gi.active = false;
   medium_gi.active = false;
   high_gi.presents_without = 0;
@@ -1139,6 +1173,8 @@ void OnBindPipeline(
             break;
           case rtgi_patcher::Role::SPATIAL_FILTER_DISK:
           case rtgi_patcher::Role::UPSCALE_2X_MEDIUM:
+          case rtgi_patcher::Role::SSR_PREPARE_INPUTS_FULL_RATE:
+          case rtgi_patcher::Role::SSR_TIDY_CHECKERBOARD:
             break;
         }
       });
@@ -1154,14 +1190,12 @@ void PollTier(TierDetection& tier, const char* name) {
       if (guides::DiagGuidesEnabled()) {
         guides::LogEvent(std::string(name) + " RTGI pipeline detected");
       }
-      ApplyRrState();
     }
   } else if (++tier.presents_without >= kGiMissLimit && tier.active) {
     tier.active = false;
     if (guides::DiagGuidesEnabled()) {
-      guides::LogEvent(std::string(name) + " RTGI pipeline no longer bound; bypasses released");
+      guides::LogEvent(std::string(name) + " RTGI pipeline no longer bound");
     }
-    ApplyRrState();
   }
 }
 
@@ -1175,7 +1209,54 @@ void OnPresent(
   (void)dest_rect;
   (void)dirty_rect_count;
   (void)dirty_rects;
-  if (!RrActive()) return;
+  static bool last_rr_tripped = false;
+  static bool last_rr_running = false;
+  const bool rr_tripped = sl_rr::GetRrTrip();
+  const bool rr_active = RrActive();
+  const uint64_t now_ms = GetTickCount64();
+  RrStatus next_status = RrStatus::WAITING;
+  if (!rr_active || rr_tripped) {
+    rr_not_running_since_ms = 0;
+  } else {
+    const uint64_t last_eval_ms = sl_rr::GetLastEvalTickMs();
+    const bool eval_recent =
+        last_eval_ms != 0
+        && (now_ms <= last_eval_ms || (now_ms - last_eval_ms) <= kRrEvalFreshMs);
+    if (eval_recent && sl_rr::GetLastEvalRenderedRr()) {
+      next_status = RrStatus::RUNNING;
+      rr_not_running_since_ms = 0;
+    } else {
+      if (rr_not_running_since_ms == 0) {
+        rr_not_running_since_ms = now_ms;
+      }
+      if ((now_ms - rr_not_running_since_ms) >= kRrNotRunningGraceMs) {
+        if (!sl_rr::IsArmed() || eval_recent) {
+          next_status = RrStatus::NOT_RUNNING;
+        } else if (high_gi.active || medium_gi.active) {
+          next_status = RrStatus::NO_DLSS;
+        }
+      }
+    }
+  }
+  rr_status.store(next_status);
+  if (next_status == RrStatus::NOT_RUNNING && !warned_rr_not_running) {
+    warned_rr_not_running = true;
+    if (!sl_rr::IsArmed()) {
+      sl_rr::LogWarn("Ray Reconstruction is on but not running: Streamline hooks are not armed");
+    } else {
+      const char* reason = sl_rr::GetLastFallbackReason();
+      sl_rr::LogWarn(
+          std::string("Ray Reconstruction is on but not running (last fallback: ")
+          + (reason != nullptr ? reason : "unknown") + ")");
+    }
+  }
+  const bool rr_running = next_status == RrStatus::RUNNING;
+  if (rr_tripped != last_rr_tripped || rr_running != last_rr_running) {
+    last_rr_tripped = rr_tripped;
+    last_rr_running = rr_running;
+    ApplyRrState();
+  }
+  if (!rr_active) return;
 
   sl_rr::Poll();
   responsivity::Poll();
@@ -1185,7 +1266,7 @@ void OnPresent(
   if (!high_gi.active && !medium_gi.active
       && high_gi.presents_without >= kGiMissLimit && !warned_no_gi) {
     warned_no_gi = true;
-    sl_rr::LogWarn("no Medium/High RTGI pipeline detected; denoiser bypasses stay off");
+    sl_rr::LogWarn("no Medium/High RTGI pipeline detected; Ray Reconstruction works best with it on");
   }
 }
 
@@ -1209,6 +1290,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
       // Denoiser replacements are consumed by the bind-time async path.
       renodx::utils::shader::use_replace_async = true;
+      renodx::utils::state::use_pipeline_tracking = true;
+      renodx::utils::state::use_descriptor_tables = true;
 
       renodx::utils::random::binds.push_back(&shader_injection.custom_random);
 
