@@ -1,11 +1,11 @@
-// fh6_rtgi_resolve — High RTGI_Resolve, draw 5441.
-// Faithful pointwise replacement: preserves the game's depth rejection,
-// packed-normal decode, CoCg reconstruction, and normal-lobe contribution.
+// fh6_rtgi_raw_resolve — High RTGI_Resolve raw write-back.
+// Runs after the game's own RTGI_Resolve dispatch. Leaves mirror-smooth pixels
+// and invalid-depth pixels untouched; blends raw RTGI into u0 elsewhere using
+// the raw buffer copied before the temporal pass. No occlusion fade is applied.
 
 Texture2D<uint4> g_packed_normal : register(t0, space36);
 Texture2D<float4> g_depth : register(t1, space36);
-Texture2D<half4> g_radiance_a : register(t22, space36);
-Texture2D<half4> g_radiance_b : register(t23, space36);
+ByteAddressBuffer g_raw : register(t0, space1);
 RWTexture2D<float4> g_output : register(u0, space36);
 
 cbuffer Constants : register(b0, space36)
@@ -14,9 +14,24 @@ cbuffer Constants : register(b0, space36)
     int2 g_radiance_scale : packoffset(c20.x);
 };
 
+float4 UnpackHalf4(uint2 packed)
+{
+    return float4(
+        f16tof32(packed.x & 0xFFFFu),
+        f16tof32(packed.x >> 16u),
+        f16tof32(packed.y & 0xFFFFu),
+        f16tof32(packed.y >> 16u));
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 dispatch_id : SV_DispatchThreadID)
 {
+    const uint2 raw_bounds = g_raw.Load4(0u).xy;
+    if (raw_bounds.x == 0u || raw_bounds.y == 0u)
+    {
+        return;
+    }
+
     const int2 pixel = int2(dispatch_id.xy);
     uint output_width, output_height;
     g_output.GetDimensions(output_width, output_height);
@@ -31,11 +46,17 @@ void main(uint3 dispatch_id : SV_DispatchThreadID)
                                    : (g_depth_constants.w / (depth - g_depth_constants.z));
     if (linear_depth <= 1.0e-6f)
     {
-        g_output[pixel] = float4(0.0f, 0.0f, 0.0f, 1.0f);
         return;
     }
 
     const uint4 packed_normal = g_packed_normal.Load(int3(pixel, 0));
+    const float gloss = float(packed_normal.x & 255u) * (1.0f / 255.0f);
+    const float mirror = smoothstep(0.90f, 0.98f, gloss);
+    if (mirror >= 1.0f)
+    {
+        return;
+    }
+
     float2 oct = float2(
         float((packed_normal.x >> 8u) & 4095u),
         float(packed_normal.x >> 20u)) * 0.0004884005174972117f - 1.0f;
@@ -48,14 +69,16 @@ void main(uint3 dispatch_id : SV_DispatchThreadID)
     float3 normal = decoded * rsqrt(dot(decoded, decoded));
     normal *= rsqrt(dot(normal, normal));
 
-    const int2 radiance_pixel = pixel / g_radiance_scale;
-    const half4 radiance_a = g_radiance_a.Load(int3(radiance_pixel, 0));
-    const half4 radiance_b = g_radiance_b.Load(int3(radiance_pixel, 0));
-    const float normal_lobe = dot(normal, float3(radiance_b.xyz)) + radiance_b.w;
+    const uint2 radiance_pixel = min(uint2(pixel / g_radiance_scale), raw_bounds - 1u);
+    const uint4 packed_raw = g_raw.Load4(16u + (radiance_pixel.y * raw_bounds.x + radiance_pixel.x) * 16u);
+    const float4 radiance_a = UnpackHalf4(packed_raw.xy);
+    const float4 radiance_b = UnpackHalf4(packed_raw.zw);
+    const float normal_lobe = dot(normal, radiance_b.xyz) + radiance_b.w;
 
-    g_output[pixel] = float4(
+    const float4 raw_out = float4(
         (radiance_a.x - radiance_a.y) + normal_lobe,
         normal_lobe + radiance_a.y,
         normal_lobe - radiance_a.y - radiance_a.x,
-        radiance_a.w);
+        radiance_a.z);
+    g_output[pixel] = (mirror > 0.0f) ? lerp(raw_out, g_output[pixel], mirror) : raw_out;
 }

@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <numbers>
 #include <string>
 #include <vector>
 
@@ -140,7 +141,6 @@ inline sl::Feature init_features_patched_storage[kMaxInitFeatures + 1] = {};
 // settings
 // ---------------------------------------------------------------------------
 
-inline std::atomic<bool> rr_init_injection_enabled{true};
 inline std::atomic<bool> rr_runtime_load_enabled{true};
 inline std::atomic<bool> rr_redirect_enabled{true};
 
@@ -149,8 +149,6 @@ inline std::atomic<bool> rr_redirect_enabled{true};
 inline std::atomic<uint32_t> rr_preset_override{
     static_cast<uint32_t>(sl::DLSSDPreset::ePresetF)};
 
-inline void SetInitInjection(bool enabled) { rr_init_injection_enabled.store(enabled); }
-inline bool GetInitInjection() { return rr_init_injection_enabled.load(); }
 inline void SetRuntimeLoad(bool enabled) { rr_runtime_load_enabled.store(enabled); }
 inline bool GetRuntimeLoad() { return rr_runtime_load_enabled.load(); }
 inline void SetRrRedirect(bool enabled) { rr_redirect_enabled.store(enabled); }
@@ -194,6 +192,17 @@ inline bool GetVramWarned() { return rr_vram_warned.load(); }
 inline void SetRrPreset(uint32_t preset) { rr_preset_override.store(preset); }
 inline uint32_t GetRrPreset() { return rr_preset_override.load(); }
 
+// Outcome of the latest DLSS evaluate that entered the redirect block.
+// Readers should load the timestamp with acquire before reading the outcome so
+// a new timestamp is never paired with an older outcome.
+inline std::atomic<uint64_t> last_eval_tick_ms{0};
+inline std::atomic<bool> last_eval_rendered_rr{false};
+inline std::atomic<const char*> last_fallback_reason{nullptr};
+
+inline uint64_t GetLastEvalTickMs() { return last_eval_tick_ms.load(std::memory_order_acquire); }
+inline bool GetLastEvalRenderedRr() { return last_eval_rendered_rr.load(std::memory_order_relaxed); }
+inline const char* GetLastFallbackReason() { return last_fallback_reason.load(std::memory_order_relaxed); }
+
 // ---------------------------------------------------------------------------
 // state captured from the game, read by the redirect
 // ---------------------------------------------------------------------------
@@ -217,6 +226,12 @@ inline bool constants_seen = false;
 inline void* d3d_device = nullptr;
 inline uint32_t scaling_input_width = 0;
 inline uint32_t scaling_input_height = 0;
+// The game's depth tag. The resource is AddRef'd for as long as it is held and
+// only ever swapped under state_mutex, so the evaluate hook can borrow it while
+// the tag mutex is taken. UINT32_MAX is Streamline's "state not provided" and
+// cannot be used as a barrier state.
+inline ID3D12Resource* depth_tag_resource = nullptr;
+inline uint32_t depth_tag_state = UINT32_MAX;
 
 // ---------------------------------------------------------------------------
 // DLSS-RR load + feature functions
@@ -475,6 +490,28 @@ inline bool EnsureGuideResources(
 // hooks — the DLSS-SR evaluate is answered with DLSS-RR; the rest forward
 // ---------------------------------------------------------------------------
 
+// Must be called with state_mutex held. The tag resource is held by reference
+// only while it is the current tag, matching the borrowed-device pattern used
+// by HookedSlSetD3DDevice.
+inline void CaptureDepthTag(const sl::ResourceTag* tags, uint32_t num_tags) {
+  if (tags == nullptr) return;
+  for (uint32_t i = 0; i < num_tags; ++i) {
+    if (tags[i].type != sl::kBufferTypeDepth) continue;
+    const sl::Resource* tagged = tags[i].resource;
+    if (tagged == nullptr) return;
+    auto* native = reinterpret_cast<ID3D12Resource*>(tagged->native);
+    if (native != depth_tag_resource) {
+      // Take the new reference before dropping the old one: the tag can name the
+      // resource we already hold.
+      if (native != nullptr) native->AddRef();
+      if (depth_tag_resource != nullptr) depth_tag_resource->Release();
+      depth_tag_resource = native;
+    }
+    depth_tag_state = tagged->state;
+    return;
+  }
+}
+
 inline void CaptureScalingInput(const sl::ResourceTag* tags, uint32_t num_tags) {
   if (tags == nullptr) return;
   for (uint32_t i = 0; i < num_tags; ++i) {
@@ -552,10 +589,12 @@ inline sl::Result HookedSlInit(const sl::Preferences& pref, uint64_t sdk_version
   if (guides::DiagGuidesEnabled()) {
     guides::LogOnce("slinit:entered", "HookedSlInit reached (Streamline hook is live)");
   }
-  // Build the effective feature list with DLSS-RR appended, unless the game
-  // already asked for it or the list is a shape we do not touch. Only the
-  // feature-list fields are patched; everything else stays as the game wrote
-  // it, and the original fields are restored right after the call.
+  // Build the effective feature list with DLSS-RR appended when the NVIDIA
+  // driver is installed, unless the game already asked for it or the list is
+  // a shape we do not touch. Check only that nvapi64.dll exists in the system
+  // directory: do not load it or create a DXGI factory before slInit. Only
+  // the feature-list fields are patched; everything else stays as the game
+  // wrote it, and the original fields are restored right after the call.
   const uint32_t requested_count = pref.featuresToLoad != nullptr ? pref.numFeaturesToLoad : 0;
   uint32_t patched_count = 0;
   bool appended_rr = false;
@@ -565,9 +604,22 @@ inline sl::Result HookedSlInit(const sl::Preferences& pref, uint64_t sdk_version
       init_features_patched_storage[patched_count++] = pref.featuresToLoad[i];
       if (pref.featuresToLoad[i] == sl::kFeatureDLSS_RR) rr_requested = true;
     }
-    if (!rr_requested && GetInitInjection()) {
-      init_features_patched_storage[patched_count++] = sl::kFeatureDLSS_RR;
-      appended_rr = true;
+    if (!rr_requested) {
+      wchar_t system_dir[MAX_PATH] = {};
+      const UINT system_dir_len = GetSystemDirectoryW(system_dir, MAX_PATH);
+      bool nvidia_driver_installed = false;
+      if (system_dir_len > 0 && system_dir_len < MAX_PATH) {
+        const std::wstring nvapi_path = std::wstring(system_dir, system_dir_len) + L"\\nvapi64.dll";
+        const DWORD attrs = GetFileAttributesW(nvapi_path.c_str());
+        nvidia_driver_installed =
+            attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+      }
+      if (nvidia_driver_installed) {
+        init_features_patched_storage[patched_count++] = sl::kFeatureDLSS_RR;
+        appended_rr = true;
+      } else {
+        LogInfo("no NVIDIA driver found; Ray Reconstruction not requested");
+      }
     }
   }
 
@@ -647,6 +699,7 @@ inline sl::Result HookedSlSetTag(
   LogGameTags("slSetTag", tags, num_tags);
   const std::lock_guard lock(state_mutex);
   CaptureScalingInput(tags, num_tags);
+  CaptureDepthTag(tags, num_tags);
   return result;
 }
 
@@ -658,6 +711,7 @@ inline sl::Result HookedSlSetTagForFrame(
   LogGameTags("slSetTagForFrame", tags, num_tags);
   const std::lock_guard lock(state_mutex);
   CaptureScalingInput(tags, num_tags);
+  CaptureDepthTag(tags, num_tags);
   return result;
 }
 
@@ -745,6 +799,9 @@ inline sl::Result HookedSlEvaluateFeature(
     // Every early-out below hands the frame back to the untouched SR call. Log
     // each distinct reason once so a machine that never reaches RR says why.
     const auto fallback = [&](const char* reason) {
+      last_fallback_reason.store(reason, std::memory_order_relaxed);
+      last_eval_rendered_rr.store(false, std::memory_order_relaxed);
+      last_eval_tick_ms.store(GetTickCount64(), std::memory_order_release);
       if (guides::DiagGuidesEnabled()) {
         guides::LogOnce(std::string("fallback:") + reason,
                         std::string("falling back to SR: ") + reason);
@@ -783,6 +840,8 @@ inline sl::Result HookedSlEvaluateFeature(
     void* device = nullptr;
     uint32_t input_width = 0;
     uint32_t input_height = 0;
+    ID3D12Resource* depth = nullptr;
+    uint32_t depth_state = UINT32_MAX;
     {
       const std::lock_guard lock(state_mutex);
       captured = dlss_options;
@@ -791,6 +850,10 @@ inline sl::Result HookedSlEvaluateFeature(
       device = d3d_device;
       input_width = scaling_input_width;
       input_height = scaling_input_height;
+      // Borrowed: the tag resources keep their own references until a later tag
+      // replaces them, and the guide pass runs before this evaluate returns.
+      depth = depth_tag_resource;
+      depth_state = depth_tag_state;
     }
 
     if (real_dlssd_set_options == nullptr) {
@@ -832,10 +895,28 @@ inline sl::Result HookedSlEvaluateFeature(
       world_to_view_rows[row][2] = world_to_view[row].z;
       world_to_view_rows[row][3] = world_to_view[row].w;
     }
+    // View-space ray scale for the specular-albedo guide: tan(fovY/2) per axis.
+    // Both zero tells the shader the camera is unknown.
+    float view_ray_scale[2] = {};
+    if (std::isfinite(constants.cameraFOV) && constants.cameraFOV > 0.f
+        && constants.cameraFOV < std::numbers::pi_v<float>
+        && std::isfinite(constants.cameraAspectRatio)
+        && constants.cameraAspectRatio > 0.f) {
+      float tan_half_fov_y = std::tan(constants.cameraFOV * 0.5f);
+      const float tan_half_fov_x = tan_half_fov_y * constants.cameraAspectRatio;
+      // view_to_world[1] already holds the derived view-space up, cross(fwd, right).
+      // A zero cameraUp gives a zero dot and never flips.
+      const float up_dot = view_to_world[1].x * constants.cameraUp.x
+                           + view_to_world[1].y * constants.cameraUp.y
+                           + view_to_world[1].z * constants.cameraUp.z;
+      if (up_dot < 0.f) tan_half_fov_y = -tan_half_fov_y;
+      view_ray_scale[0] = tan_half_fov_x;
+      view_ray_scale[1] = tan_half_fov_y;
+    }
     const guides::ReadyGuides real_guides = guides::PrepareEvaluate(
         reinterpret_cast<ID3D12Device*>(device),
         reinterpret_cast<ID3D12GraphicsCommandList*>(cmd), input_width,
-        input_height, world_to_view_rows);
+        input_height, world_to_view_rows, view_ray_scale, depth, depth_state);
 
     sl::ViewportHandle viewport(0u);
     if (inputs != nullptr) {
@@ -987,6 +1068,8 @@ inline sl::Result HookedSlEvaluateFeature(
     if (rr_result != sl::Result::eOk && rr_result != sl::Result::eWarnOutOfVRAM) {
       return bail("RR evaluate failed", rr_result);
     }
+    last_eval_rendered_rr.store(true, std::memory_order_relaxed);
+    last_eval_tick_ms.store(GetTickCount64(), std::memory_order_release);
     if (rr_result == sl::Result::eWarnOutOfVRAM) {
       rr_vram_warned.store(true);
       guides::LogOnce(
@@ -1024,6 +1107,7 @@ inline sl::Result HookedSlGetFeatureFunction(
 
 inline std::mutex detour_mutex;
 inline std::atomic<bool> armed = false;
+inline bool IsArmed() { return armed.load(); }
 
 inline bool ArmStreamlineHooks(HMODULE interposer) {
   if (armed.load()) return true;
@@ -1288,6 +1372,14 @@ inline void UninstallHooks() {
       if (had_loader) loader_hooks_installed.store(false);
       if (had_streamline) armed.store(false);
     }
+  }
+  {
+    const std::lock_guard lock(state_mutex);
+    if (depth_tag_resource != nullptr) {
+      depth_tag_resource->Release();
+      depth_tag_resource = nullptr;
+    }
+    depth_tag_state = UINT32_MAX;
   }
 }
 

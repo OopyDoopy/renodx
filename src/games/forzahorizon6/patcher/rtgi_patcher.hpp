@@ -9,6 +9,9 @@
  * (rtgi_signature.hpp); discovered hashes receive live, per-device runtime replacements
  * on the bind-time replacement path, so a toggle applies within a frame and the game's
  * pipelines are never modified.
+ *
+ * The same path replaces the reflection ray-list prepare pass and skips the checkerboard
+ * hole fill when Ray Reconstruction is enabled.
  */
 
 #pragma once
@@ -36,34 +39,33 @@
 
 namespace rtgi_patcher {
 
-inline constexpr uint8_t HIGH_TIER_MASK = 1u << 0u;
-inline constexpr uint8_t MEDIUM_TIER_MASK = 1u << 1u;
-
 struct RoleReplacement {
   std::span<const uint8_t> shader;
-  uint8_t tier_mask = 0u;
 };
 
 // Indexed by Role.
 inline constexpr std::array<RoleReplacement, ROLE_COUNT> ROLE_REPLACEMENTS = {{
-    {.shader = __fh6_rtgi_spatial_filter_disk, .tier_mask = HIGH_TIER_MASK | MEDIUM_TIER_MASK},
-    {.shader = __fh6_rtgi_temporal_filter, .tier_mask = HIGH_TIER_MASK},
-    {.shader = __fh6_rtgi_resolve, .tier_mask = HIGH_TIER_MASK},
-    {.shader = __fh6_rtgi_temporal_filter, .tier_mask = MEDIUM_TIER_MASK},
-    {.shader = __fh6_rtgi_upscale2x, .tier_mask = MEDIUM_TIER_MASK},
+    {.shader = {}},
+    {.shader = {}},
+    {.shader = {}},
+    {.shader = {}},
+    {.shader = {}},
+    {.shader = __fh6_ssr_prepare_inputs_full_rate},
+    {.shader = __fh6_ssr_tidy_checkerboard_skip},
 }};
 
 // utils::pipeline never marks replacement pipelines (is_replacement stays false), so this
 // add-on's own replacement and guide compute shaders are excluded by bytecode CRC32.
-static const std::array<uint32_t, 5> OWN_SHADER_HASHES = [] {
-  constexpr std::array<std::span<const uint8_t>, 5> own_shaders = {
-      __fh6_rtgi_spatial_filter_disk,
-      __fh6_rtgi_temporal_filter,
-      __fh6_rtgi_resolve,
-      __fh6_rtgi_upscale2x,
+static const std::array<uint32_t, 6> OWN_SHADER_HASHES = [] {
+  constexpr std::array<std::span<const uint8_t>, 6> own_shaders = {
+      __fh6_rtgi_raw_copy,
+      __fh6_rtgi_raw_resolve,
+      __fh6_rtgi_raw_upscale2x,
       __fh6_guide_nr,
+      __fh6_ssr_prepare_inputs_full_rate,
+      __fh6_ssr_tidy_checkerboard_skip,
   };
-  std::array<uint32_t, 5> hashes = {};
+  std::array<uint32_t, 6> hashes = {};
   std::ranges::transform(own_shaders, hashes.begin(), [](std::span<const uint8_t> shader) {
     return renodx::utils::hash::ComputeCRC32(shader.data(), shader.size());
   });
@@ -73,7 +75,7 @@ static const std::array<uint32_t, 5> OWN_SHADER_HASHES = [] {
 struct State {
   std::shared_mutex mutex;
   reshade::api::device* device = nullptr;
-  uint8_t enabled_tier_mask = 0u;
+  bool replacements_enabled = false;
   std::array<std::vector<uint32_t>, ROLE_COUNT> role_shader_hashes = {};
   // Hashes registered on `device`; empty whenever `device` is null.
   std::unordered_set<uint32_t> registered_shader_hashes;
@@ -91,21 +93,16 @@ static void Reconcile() {
   // disabled one. Pipeline destruction inside these calls cannot re-enter this module because it
   // observes no destroy_pipeline event.
   std::unique_lock lock(state.mutex);
-  // A tier applies only when every role it replaces is resolved, so a fail-closed role never
-  // leaves a partial bypass (for example spatial and resolve replaced, temporal original).
-  const auto is_tier_ready = [](uint8_t tier_mask) {
-    if ((state.enabled_tier_mask & tier_mask) == 0u) return false;
-    for (size_t role_index = 0u; role_index < ROLE_COUNT; ++role_index) {
-      if ((ROLE_REPLACEMENTS[role_index].tier_mask & tier_mask) != 0u && state.role_shader_hashes[role_index].empty()) {
-        return false;
-      }
+  // Replacements apply only when every role with a replacement shader is resolved, so a
+  // fail-closed role never leaves a partial reflection replacement.
+  bool ready = state.replacements_enabled && state.device != nullptr;
+  for (size_t role_index = 0u; ready && role_index < ROLE_COUNT; ++role_index) {
+    if (!ROLE_REPLACEMENTS[role_index].shader.empty() && state.role_shader_hashes[role_index].empty()) {
+      ready = false;
     }
-    return true;
-  };
-  const uint8_t ready_tier_mask = static_cast<uint8_t>(
-      (is_tier_ready(HIGH_TIER_MASK) ? HIGH_TIER_MASK : 0u) | (is_tier_ready(MEDIUM_TIER_MASK) ? MEDIUM_TIER_MASK : 0u));
+  }
   for (size_t role_index = 0u; role_index < ROLE_COUNT; ++role_index) {
-    const bool replace_role = state.device != nullptr && (ROLE_REPLACEMENTS[role_index].tier_mask & ready_tier_mask) != 0u;
+    const bool replace_role = ready && !ROLE_REPLACEMENTS[role_index].shader.empty();
     for (const uint32_t shader_hash : state.role_shader_hashes[role_index]) {
       if (state.registered_shader_hashes.contains(shader_hash) == replace_role) continue;
       if (replace_role) {

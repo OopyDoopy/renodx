@@ -27,8 +27,10 @@ enum class Role : uint8_t {
   RESOLVE_HIGH,
   TEMPORAL_FILTER_MEDIUM,
   UPSCALE_2X_MEDIUM,
+  SSR_PREPARE_INPUTS_FULL_RATE,
+  SSR_TIDY_CHECKERBOARD,
 };
-inline constexpr size_t ROLE_COUNT = 5u;
+inline constexpr size_t ROLE_COUNT = 7u;
 
 enum class MatchKind : uint8_t {
   NONE,
@@ -56,6 +58,8 @@ struct Target {
   std::string_view pdb_name;
   std::array<uint32_t, 3> num_threads = {};
   std::span<const ResourceBinding> resources;
+  // False when other game shaders share this exact ABI with different code (the SSR variants), so only the debug name may match.
+  bool psv0_fallback = true;
 };
 
 struct Classification {
@@ -128,6 +132,28 @@ inline constexpr std::array<ResourceBinding, 7> UPSCALE_2X_RESOURCES = {{
     {.res_type = PSV_RESOURCE_UAV_TYPED, .space = RTGI_REGISTER_SPACE, .lower_bound = 0u, .upper_bound = 0u},
 }};
 
+inline constexpr std::array<ResourceBinding, 12> SSR_PREPARE_INPUTS_RESOURCES = {{
+    {.res_type = PSV_RESOURCE_CBV, .space = 0u, .lower_bound = 3u, .upper_bound = 3u},
+    {.res_type = PSV_RESOURCE_SRV_TYPED, .space = 40u, .lower_bound = 0u, .upper_bound = UINT32_MAX},
+    {.res_type = PSV_RESOURCE_SRV_TYPED, .space = 0u, .lower_bound = 0u, .upper_bound = 0u},
+    {.res_type = PSV_RESOURCE_SRV_TYPED, .space = 0u, .lower_bound = 1u, .upper_bound = 1u},
+    {.res_type = PSV_RESOURCE_UAV_TYPED, .space = 0u, .lower_bound = 1u, .upper_bound = 1u},
+    {.res_type = PSV_RESOURCE_UAV_TYPED, .space = 0u, .lower_bound = 2u, .upper_bound = 2u},
+    {.res_type = PSV_RESOURCE_UAV_TYPED, .space = 0u, .lower_bound = 3u, .upper_bound = 3u},
+    {.res_type = PSV_RESOURCE_UAV_TYPED, .space = 0u, .lower_bound = 4u, .upper_bound = 4u},
+    {.res_type = PSV_RESOURCE_UAV_TYPED, .space = 0u, .lower_bound = 5u, .upper_bound = 5u},
+    {.res_type = PSV_RESOURCE_UAV_TYPED, .space = 0u, .lower_bound = 6u, .upper_bound = 6u},
+    {.res_type = PSV_RESOURCE_UAV_TYPED, .space = 0u, .lower_bound = 7u, .upper_bound = 7u},
+    {.res_type = PSV_RESOURCE_UAV_TYPED, .space = 0u, .lower_bound = 8u, .upper_bound = 8u},
+}};
+
+inline constexpr std::array<ResourceBinding, 4> SSR_TIDY_CHECKERBOARD_RESOURCES = {{
+    {.res_type = PSV_RESOURCE_SRV_TYPED, .space = 0u, .lower_bound = 0u, .upper_bound = 0u},
+    {.res_type = PSV_RESOURCE_UAV_TYPED, .space = 0u, .lower_bound = 0u, .upper_bound = 0u},
+    {.res_type = PSV_RESOURCE_UAV_TYPED, .space = 0u, .lower_bound = 1u, .upper_bound = 1u},
+    {.res_type = PSV_RESOURCE_UAV_TYPED, .space = 0u, .lower_bound = 2u, .upper_bound = 2u},
+}};
+
 // Indexed by Role.
 inline constexpr std::array<Target, ROLE_COUNT> TARGETS = {{
     {
@@ -159,6 +185,20 @@ inline constexpr std::array<Target, ROLE_COUNT> TARGETS = {{
         .pdb_name = "RTGI_Upscale2x.cshader.pdb",
         .num_threads = {16u, 8u, 1u},
         .resources = UPSCALE_2X_RESOURCES,
+    },
+    {
+        .role = Role::SSR_PREPARE_INPUTS_FULL_RATE,
+        .pdb_name = "SSR_FullScreen_PrepareInputs_Rough_MipFiltered_DXR.cshader.pdb",
+        .num_threads = {8u, 8u, 1u},
+        .resources = SSR_PREPARE_INPUTS_RESOURCES,
+        .psv0_fallback = false,
+    },
+    {
+        .role = Role::SSR_TIDY_CHECKERBOARD,
+        .pdb_name = "SSR_FullScreen_TidyCheckerboard_Rough_MipFiltered.cshader.pdb",
+        .num_threads = {8u, 8u, 1u},
+        .resources = SSR_TIDY_CHECKERBOARD_RESOURCES,
+        .psv0_fallback = false,
     },
 }};
 static_assert(std::ranges::all_of(std::views::iota(size_t{0u}, ROLE_COUNT), [](size_t role_index) {
@@ -285,7 +325,9 @@ inline Classification Classify(std::span<const uint8_t> bytecode) {
     };
   }
 
-  const auto matches_exact_abi = [&matches_abi](const Target& target) { return matches_abi(target, true); };
+  const auto matches_exact_abi = [&matches_abi](const Target& target) {
+    return target.psv0_fallback && matches_abi(target, true);
+  };
   const auto fallback_target = std::ranges::find_if(TARGETS, matches_exact_abi);
   if (fallback_target == TARGETS.end()) return {};
   // Exact PSV0 cannot separate targets that share one ABI (both temporal filters), so fail closed.

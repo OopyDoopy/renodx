@@ -35,6 +35,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include <nvsdk_ngx.h>
 #include <nvsdk_ngx_defs.h>
@@ -92,6 +93,19 @@ inline bool mask_filled = false;
 // below compares against this, so a slow drift accumulates and eventually lands.
 inline float mask_filled_value = 0.f;
 
+// Retired masks stay alive until this many subsequent NGX evaluates have run,
+// because a command list from an earlier frame may still be reading the old
+// texture or its upload buffer on the GPU. The hook sees every NGX feature, so
+// several evaluates can belong to one frame.
+struct RetiredMask {
+  ID3D12Resource* texture = nullptr;
+  ID3D12Resource* upload = nullptr;
+  uint64_t retired_at_evaluate = 0;
+};
+inline constexpr uint64_t kRetireAfterEvaluates = 32;
+inline std::atomic<uint64_t> evaluate_count{0};
+inline std::vector<RetiredMask> retired_masks;
+
 // A refill lands only once the value has moved this many SNORM8 steps from what
 // the texture holds (254 steps span the full -1..1 range). In speed-relative
 // mode the value is recomputed every frame, so without a deadband a
@@ -107,8 +121,10 @@ inline void LogWarn(const std::string& message) {
   reshade::log::message(reshade::log::level::warning, ("responsivity: " + message).c_str());
 }
 
-// Frees the mask and its staging buffer. The upload buffer is persistently
-// mapped, so it is unmapped before release. Caller must hold mask_mutex.
+// Frees the live mask, its staging buffer, and any retired masks still waiting
+// to age out. The live upload buffer is persistently mapped, so it is unmapped
+// before release; retired upload buffers may stay mapped until released.
+// Caller must hold mask_mutex.
 inline void ReleaseMaskResources() {
   if (mask_upload_mapped != nullptr) {
     mask_upload->Unmap(0, nullptr);
@@ -122,19 +138,46 @@ inline void ReleaseMaskResources() {
     mask_upload->Release();
     mask_upload = nullptr;
   }
+  mask_width = 0;
+  mask_height = 0;
   mask_filled = false;
+  for (const RetiredMask& entry : retired_masks) {
+    if (entry.texture != nullptr) entry.texture->Release();
+    if (entry.upload != nullptr) entry.upload->Release();
+  }
+  retired_masks.clear();
 }
 
 // Creates (or resizes) the mask and fills it with one SNORM8 value. The fill is
 // a CopyTextureRegion from a memset upload buffer: no descriptors, no shader.
-// Caller must hold mask_mutex.
+// On resize the old resources are retired instead of released immediately so
+// in-flight GPU work can finish reading them. Caller must hold mask_mutex.
 inline bool EnsureMask(
     ID3D12Device* device, ID3D12GraphicsCommandList* cmd_list, uint32_t width, uint32_t height,
-    float target) {
+    float target, uint64_t current_evaluate) {
   if (device == nullptr || cmd_list == nullptr || width == 0u || height == 0u) return false;
 
+  std::erase_if(retired_masks, [current_evaluate](const RetiredMask& entry) {
+    if (current_evaluate < entry.retired_at_evaluate + kRetireAfterEvaluates) {
+      return false;
+    }
+    if (entry.texture != nullptr) entry.texture->Release();
+    if (entry.upload != nullptr) entry.upload->Release();
+    return true;
+  });
+
   if (mask_texture != nullptr && (mask_width != width || mask_height != height)) {
-    ReleaseMaskResources();
+    retired_masks.push_back(RetiredMask{
+        .texture = mask_texture,
+        .upload = mask_upload,
+        .retired_at_evaluate = current_evaluate,
+    });
+    mask_texture = nullptr;
+    mask_upload = nullptr;
+    mask_upload_mapped = nullptr;
+    mask_width = 0;
+    mask_height = 0;
+    mask_filled = false;
   }
 
   if (mask_texture == nullptr) {
@@ -253,6 +296,7 @@ inline bool EnsureMask(
 inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeature(
     ID3D12GraphicsCommandList* cmd_list, const NVSDK_NGX_Handle* handle,
     const NVSDK_NGX_Parameter* parameters, PFN_NVSDK_NGX_ProgressCallback callback) {
+  const uint64_t current_evaluate = evaluate_count.fetch_add(1, std::memory_order_relaxed) + 1;
   if (parameters != nullptr && enabled.load()) {
     // One line on the first evaluate we see, so the log shows the hook firing
     // even when the value is left at 0.
@@ -266,12 +310,12 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeature(
     if (target != 0.f && cmd_list != nullptr) {
       uint32_t width = 0;
       uint32_t height = 0;
-      writable->Get(NVSDK_NGX_Parameter_Width, &width);
-      writable->Get(NVSDK_NGX_Parameter_Height, &height);
+      writable->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &width);
+      writable->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &height);
       ID3D12Device* device = nullptr;
       if (SUCCEEDED(cmd_list->GetDevice(IID_PPV_ARGS(&device))) && device != nullptr) {
         const std::lock_guard lock(mask_mutex);
-        if (EnsureMask(device, cmd_list, width, height, target)) {
+        if (EnsureMask(device, cmd_list, width, height, target, current_evaluate)) {
           mask = mask_texture;
         } else if (width == 0u || height == 0u) {
           // The caller did not publish the render size on its parameter object,
