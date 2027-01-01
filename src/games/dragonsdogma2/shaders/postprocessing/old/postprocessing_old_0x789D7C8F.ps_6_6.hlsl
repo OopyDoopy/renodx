@@ -292,7 +292,11 @@ float4 main(
     float _126 = (screenInverseSize.x * SV_Position.x) + -0.5f;
     float _127 = (screenInverseSize.y * SV_Position.y) + -0.5f;
     float _128 = dot(float2(_126, _127), float2(_126, _127));
-    float _131 = ((_128 * fDistortionCoef) + 1.0f) * fCorrectCoef;
+    // CUSTOM: Scale lens distortion (with zoom-crop correction) and chromatic aberration independently
+    float custom_distortion_coef = fDistortionCoef * CUSTOM_LENS_DISTORTION;
+    float custom_correct_coef = lerp(1.0f, fCorrectCoef, CUSTOM_LENS_DISTORTION);
+    float custom_refraction = fRefraction * CUSTOM_CHROMATIC_ABERRATION;
+    float _131 = ((_128 * custom_distortion_coef) + 1.0f) * custom_correct_coef;
     float _132 = _131 * _126;
     float _133 = _131 * _127;
     float _134 = _132 + 0.5f;
@@ -384,11 +388,10 @@ float4 main(
           _424 = _392.y;
         } while (false);
       } else {
-        float _397 = _128 + fRefraction;
-        float _399 = (_397 * fDistortionCoef) + 1.0f;
-        float _400 = _126 * fCorrectCoef;
-        float _402 = _127 * fCorrectCoef;
-        float _408 = ((_397 + fRefraction) * fDistortionCoef) + 1.0f;
+        float _399 = (custom_refraction * fDistortionCoef) + (_128 * custom_distortion_coef) + 1.0f;
+        float _400 = _126 * custom_correct_coef;
+        float _402 = _127 * custom_correct_coef;
+        float _408 = ((custom_refraction * 2.0f) * fDistortionCoef) + (_128 * custom_distortion_coef) + 1.0f;
         float4 _415 = RE_POSTPROCESS_Color.Sample(BilinearClamp, float2(_134, _135));
         float4 _417 = RE_POSTPROCESS_Color.Sample(BilinearClamp, float2(((_400 * _399) + 0.5f), ((_402 * _399) + 0.5f)));
         float4 _419 = RE_POSTPROCESS_Color.Sample(BilinearClamp, float2(((_400 * _408) + 0.5f), ((_402 * _408) + 0.5f)));
@@ -399,12 +402,12 @@ float4 main(
       _988 = (_112 * _423);
       _989 = (_112 * _424);
       _990 = _422;
-      _991 = fDistortionCoef;
+      _991 = custom_distortion_coef;
       _992 = 0.0f;
       _993 = 0.0f;
       _994 = 0.0f;
       _995 = 0.0f;
-      _996 = fCorrectCoef;
+      _996 = custom_correct_coef;
     } while (false);
   } else {
     if (_60) {

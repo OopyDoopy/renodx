@@ -101,6 +101,8 @@ void main(
   uint3 SV_GroupThreadID : SV_GroupThreadID,
   uint SV_GroupIndex : SV_GroupIndex
 ) {
+  // CUSTOM: Optional UI visibility toggle
+  if (CUSTOM_UI_VISIBILITY == 0.f) return;
   min16int _14 = min16int((uint)(SV_GroupThreadID.x));
   min16int _16 = (min16uint)(_14) >> 1;
   min16int _19 = (min16uint)(_14) >> 2;
@@ -133,10 +135,13 @@ void main(
     _70 = _48.y;
     _71 = _48.z;
   }
-  const float3 corrected_color = renodx::color::correct::GammaSafe(float3(_69, _70, _71));
-  _69 = corrected_color.x;
-  _70 = corrected_color.y;
-  _71 = corrected_color.z;
+  // CUSTOM: Optional UI SDR EOTF emulation (2.2 gamma)
+  if (CUSTOM_GAMMA_CORRECTION_UI != 0.f) {
+    const float3 corrected_color = renodx::color::correct::GammaSafe(float3(_69, _70, _71));
+    _69 = corrected_color.x;
+    _70 = corrected_color.y;
+    _71 = corrected_color.z;
+  }
   bool _74 = (max(max(_69, _70), _71) == 0.0f);
   bool _75 = (_48.w == 0.0f);
   if (!(_75 && _74)) {
@@ -195,8 +200,9 @@ void main(
             float _268 = exp2(log2(saturate(_254.y)) * 0.012683313339948654f);
             float _269 = exp2(log2(saturate(_254.z)) * 0.012683313339948654f);
 
-            //float _296 = 10000.0f / whitePaperNitsForOverlay;
-            float _296 = 10000.0f / RENODX_GRAPHICS_WHITE_NITS;
+            // CUSTOM: Restore vanilla UI white level when tone mapping is off
+            const float ui_white_nits = (RENODX_TONE_MAP_TYPE == 0.f) ? whitePaperNitsForOverlay : RENODX_GRAPHICS_WHITE_NITS;
+            float _296 = 10000.0f / ui_white_nits;
 
             float _297 = _296 * exp2(log2(max(0.0f, (_267 + -0.8359375f)) / (18.8515625f - (_267 * 18.6875f))) * 6.277394771575928f);
             float _298 = _296 * exp2(log2(max(0.0f, (_268 + -0.8359375f)) / (18.8515625f - (_268 * 18.6875f))) * 6.277394771575928f);
@@ -223,8 +229,9 @@ void main(
           } while (false);
         }
 
-        // float _340 = 10000.0f / whitePaperNitsForOverlay;
-        float _340 = 10000.0f / RENODX_GRAPHICS_WHITE_NITS;
+        // CUSTOM: Restore vanilla UI white level when tone mapping is off
+        const float ui_white_nits_out = (RENODX_TONE_MAP_TYPE == 0.f) ? whitePaperNitsForOverlay : RENODX_GRAPHICS_WHITE_NITS;
+        float _340 = 10000.0f / ui_white_nits_out;
 
         float _349 = exp2(log2(saturate(mad(0.04331360012292862f, _328, mad(0.3292819857597351f, _327, (_326 * 0.627403974533081f))) / _340)) * 0.1593017578125f);
         float _361 = exp2(log2(saturate(mad(0.011361200362443924f, _328, mad(0.9195399880409241f, _327, (_326 * 0.06909699738025665f))) / _340)) * 0.1593017578125f);

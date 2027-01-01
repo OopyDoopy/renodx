@@ -58,6 +58,11 @@ float4 CustomLutSampling(float2 uv, float white_paper_nits) {
   float4 source = SrcTexture.SampleLevel(PointBorder, uv, 0.f);
   float3 ungraded_bt709 = renodx::color::bt709::from::AP1(source.xyz);
 
+  // CUSTOM: Apply white balance temperature/tint on non-vanilla paths
+  if (RENODX_TONE_MAP_TYPE != 0.f) {
+    ungraded_bt709 = ApplyColorTemperatureTint(ungraded_bt709, CUSTOM_COLOR_TEMP, CUSTOM_COLOR_TINT);
+  }
+
   float calculated_diffuse_white = RENODX_DIFFUSE_WHITE_NITS;
   float calculated_peak = RENODX_PEAK_WHITE_NITS / calculated_diffuse_white;
   float3 output_color = ungraded_bt709;
@@ -84,14 +89,15 @@ float4 CustomLutSampling(float2 uv, float white_paper_nits) {
   if (RENODX_TONE_MAP_TYPE == 2.f && RENODX_TONE_MAP_OPTIMIZATION == 0.f) {
     output_color = ApplyPrismToneMap(
         ungraded_bt709,
-      calculated_peak,
-        calculated_diffuse_white);
+        calculated_peak,
+        renodx::tonemap::prism::GAMUT_TARGET_P3);
   } else if (RENODX_TONE_MAP_TYPE == 1.f) {
+    const float3 vanilla_plus_ap1 =
+        (CUSTOM_COLOR_TEMP == 6500.f && CUSTOM_COLOR_TINT == 0.f)
+            ? source.xyz
+            : renodx::color::ap1::from::BT709(ungraded_bt709);
     output_color = renodx::color::bt709::from::AP1(
-        ApplyVanillaPlusToneMap(
-            source.xyz,
-            calculated_peak,
-            calculated_diffuse_white));
+        ApplyVanillaPlusToneMap(vanilla_plus_ap1, calculated_peak));
   }
 
   output_color = CustomPostProcessing(output_color, uv);
@@ -107,17 +113,22 @@ float4 CustomLutSamplingSDR(float2 uv) {
   float4 source = SrcTexture.SampleLevel(PointBorder, uv, 0.f);
   float3 ungraded_bt709 = renodx::color::bt709::from::AP1(source.xyz);
 
+  // CUSTOM: Apply white balance temperature/tint on non-vanilla paths
+  if (RENODX_TONE_MAP_TYPE != 0.f) {
+    ungraded_bt709 = ApplyColorTemperatureTint(ungraded_bt709, CUSTOM_COLOR_TEMP, CUSTOM_COLOR_TINT);
+  }
+
   float3 output_color = ungraded_bt709;
 
   if ((RENODX_TONE_MAP_TYPE == 1.f || RENODX_TONE_MAP_TYPE == 2.f)
       && RENODX_TONE_MAP_OPTIMIZATION != 0.f) {
     const float3 post_processed_ap1 = renodx::color::ap1::from::BT709(
-      CustomPostProcessing(ungraded_bt709, uv));
+        CustomPostProcessing(ungraded_bt709, uv));
     const float3 lut_uv = renodx::color::pq::EncodeSafe(post_processed_ap1, 100.f);
     return float4(SrcLUT.SampleLevel(
-      TrilinearClamp,
-      lut_uv * 0.984375f + 0.0078125f,
-      0.f).xyz, 1.f);
+        TrilinearClamp,
+        lut_uv * 0.984375f + 0.0078125f,
+        0.f).xyz, 1.f);
   }
 
   if (RENODX_TONE_MAP_TYPE == 0.f) {
@@ -126,10 +137,17 @@ float4 CustomLutSamplingSDR(float2 uv) {
   }
 
   if (RENODX_TONE_MAP_TYPE == 2.f && RENODX_TONE_MAP_OPTIMIZATION == 0.f) {
-    output_color = ApplyPrismToneMap(ungraded_bt709, 1.f, 100.f);
+    output_color = ApplyPrismToneMap(
+        ungraded_bt709,
+        1.f,
+        renodx::tonemap::prism::GAMUT_TARGET_BT709);
   } else if (RENODX_TONE_MAP_TYPE == 1.f) {
+    const float3 vanilla_plus_ap1 =
+        (CUSTOM_COLOR_TEMP == 6500.f && CUSTOM_COLOR_TINT == 0.f)
+            ? source.xyz
+            : renodx::color::ap1::from::BT709(ungraded_bt709);
     output_color = renodx::color::bt709::from::AP1(
-        ApplyVanillaPlusToneMap(source.xyz, 1.f, 100.f));
+        ApplyVanillaPlusToneMap(vanilla_plus_ap1, 1.f));
   }
 
   output_color = CustomPostProcessing(output_color, uv);

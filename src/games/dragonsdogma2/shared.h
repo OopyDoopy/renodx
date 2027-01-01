@@ -12,15 +12,15 @@
 #define SCENE_GRADE_LUT_SCALING_TARGET        shader_injection.scene_grade_lut_scaling_target
 
 #define RENODX_TONE_MAP_EXPOSURE               shader_injection.tone_map_exposure
-#define RENODX_TONE_MAP_HIGHLIGHTS             shader_injection.tone_map_highlights
-#define RENODX_TONE_MAP_SHADOWS                shader_injection.tone_map_shadows
+#define RENODX_TONE_MAP_HIGHLIGHT_INTENSITY    shader_injection.tone_map_highlight_intensity
+#define RENODX_TONE_MAP_SHADOW_BRIGHTNESS      shader_injection.tone_map_shadow_brightness
 #define RENODX_TONE_MAP_CONTRAST               shader_injection.tone_map_contrast
-#define RENODX_TONE_MAP_HIGHLIGHT_CONTRAST     shader_injection.tone_map_highlight_contrast
-#define RENODX_TONE_MAP_SHADOW_CONTRAST        shader_injection.tone_map_shadow_contrast
+#define RENODX_TONE_MAP_HIGHLIGHT_DEFINITION   shader_injection.tone_map_highlight_definition
+#define RENODX_TONE_MAP_SHADOW_SOFTNESS        shader_injection.tone_map_shadow_softness
 #define RENODX_TONE_MAP_SATURATION             shader_injection.tone_map_saturation
 #define RENODX_TONE_MAP_HIGHLIGHT_SATURATION   shader_injection.tone_map_highlight_saturation
-#define RENODX_TONE_MAP_BLOWOUT                shader_injection.tone_map_blowout
-#define RENODX_TONE_MAP_FLARE                  shader_injection.tone_map_flare
+#define RENODX_TONE_MAP_ATTENUATION            shader_injection.tone_map_attenuation
+#define RENODX_TONE_MAP_DEEP_SHADOW            shader_injection.tone_map_deep_shadow
 #define RENODX_TONE_MAP_MID_GRAY_IN            shader_injection.tone_map_mid_gray_in
 #define RENODX_TONE_MAP_MID_GRAY_OUT           shader_injection.tone_map_mid_gray_out
 #define RENODX_TONE_MAP_OPTIMIZATION           shader_injection.optimize_tonemapping
@@ -30,6 +30,14 @@
 #define CUSTOM_RANDOM                          shader_injection.custom_random
 #define CUSTOM_VIGNETTE                        shader_injection.custom_vignette
 #define CUSTOM_FXAA                            shader_injection.custom_fxaa
+#define CUSTOM_COLOR_TEMP                      shader_injection.custom_color_temp
+#define CUSTOM_COLOR_TINT                      shader_injection.custom_color_tint
+#define CUSTOM_BLOOM                           shader_injection.custom_bloom
+#define CUSTOM_LENS_GHOST                      shader_injection.custom_lens_ghost
+#define CUSTOM_LENS_DISTORTION                 shader_injection.custom_lens_distortion
+#define CUSTOM_CHROMATIC_ABERRATION            shader_injection.custom_chromatic_aberration
+#define CUSTOM_GAMMA_CORRECTION_UI             shader_injection.custom_gamma_correction_ui
+#define CUSTOM_UI_VISIBILITY                   shader_injection.custom_ui_visibility
 #define RENODX_SDR_ENCODING                shader_injection.sdr_encoding
 
 // Must be 32bit aligned
@@ -40,19 +48,16 @@ struct ShaderInjectData {
   float graphics_white_nits;
   float tone_map_type;
   float tone_map_curve;
-  float tone_map_highlight_contrast;
-  float tone_map_shadow_contrast;
-  // Legacy slots retained to preserve the injected cbuffer layout.
-  float scene_grade_saturation_correction;
-  float scene_grade_blowout_restoration;
+  float tone_map_highlight_definition;
+  float tone_map_shadow_softness;
 
   float tone_map_exposure;
-  float tone_map_highlights;
-  float tone_map_shadows;
+  float tone_map_highlight_intensity;
+  float tone_map_shadow_brightness;
   float tone_map_contrast;
   float tone_map_saturation;
-  float tone_map_blowout;
-  float tone_map_flare;
+  float tone_map_attenuation;
+  float tone_map_deep_shadow;
   float tone_map_mid_gray_in;
   float tone_map_mid_gray_out;
 
@@ -61,25 +66,19 @@ struct ShaderInjectData {
   float custom_random;
   float custom_vignette;
   float custom_fxaa;
-  // Legacy slot retained to preserve the injected cbuffer layout.
-  float custom_reserved;
-  // CPU-resolved BT.709 -> Prism matrix. The shader derives all dependent data.
-  float prism_inset_00;
-  float prism_inset_01;
-  float prism_inset_02;
-  float prism_inset_10;
-  float prism_inset_11;
-  float prism_inset_12;
-  float prism_inset_20;
-  float prism_inset_21;
-  float prism_inset_22;
+  float custom_color_temp;
+  float custom_color_tint;
+  float custom_bloom;
+  float custom_lens_ghost;
+  float custom_lens_distortion;
+  float custom_chromatic_aberration;
+  float custom_gamma_correction_ui;
+  float custom_ui_visibility;
   float sdr_encoding;
   float tone_map_highlight_saturation;
   float scene_grade_lut_strength;
   float scene_grade_lut_scaling;
   float scene_grade_lut_scaling_target;
-  // Legacy slot retained to preserve the injected cbuffer layout.
-  float padding_1;
   float optimize_tonemapping;
 };
 
