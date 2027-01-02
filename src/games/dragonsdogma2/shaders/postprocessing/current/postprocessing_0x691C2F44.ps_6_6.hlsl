@@ -318,10 +318,14 @@ float4 main(
     float _116 = (screenInverseSize.x * SV_Position.x) + -0.5f;
     float _117 = (screenInverseSize.y * SV_Position.y) + -0.5f;
     float _118 = dot(float2(_116, _117), float2(_116, _117));
-    float _120 = (_118 * fDistortionCoef) + 1.0f;
-    float _121 = fCorrectCoef * _116;
+    // CUSTOM: Scale lens distortion (with zoom-crop correction) and chromatic aberration independently
+    float custom_distortion_coef = fDistortionCoef * CUSTOM_LENS_DISTORTION;
+    float custom_correct_coef = lerp(1.0f, fCorrectCoef, CUSTOM_LENS_DISTORTION);
+    float custom_refraction = fRefraction * CUSTOM_CHROMATIC_ABERRATION;
+    float _120 = (_118 * custom_distortion_coef) + 1.0f;
+    float _121 = custom_correct_coef * _116;
     float _122 = _120 * _121;
-    float _123 = fCorrectCoef * _117;
+    float _123 = custom_correct_coef * _117;
     float _124 = _120 * _123;
     float _125 = _122 + 0.5f;
     float _126 = _124 + 0.5f;
@@ -418,62 +422,61 @@ float4 main(
         _1180 = (_399.x * _99);
         _1181 = (_399.y * _99);
         _1182 = (_399.z * _99);
-        _1183 = fDistortionCoef;
+        _1183 = custom_distortion_coef;
         _1184 = 0.0f;
         _1185 = 0.0f;
         _1186 = 0.0f;
         _1187 = 0.0f;
-        _1188 = fCorrectCoef;
+        _1188 = custom_correct_coef;
       } while (false);
     } else {
-      float _422 = ((saturate((sqrt((_116 * _116) + (_117 * _117)) - fGradationStartOffset) / (fGradationEndOffset - fGradationStartOffset)) * (1.0f - fRefractionCenterRate)) + fRefractionCenterRate) * fRefraction;
+      float _422 = ((saturate((sqrt((_116 * _116) + (_117 * _117)) - fGradationStartOffset) / (fGradationEndOffset - fGradationStartOffset)) * (1.0f - fRefractionCenterRate)) + fRefractionCenterRate) * custom_refraction;
       if (!(aberrationBlurEnable == 0)) {
         float _434 = (fBlurNoisePower * 0.125f) * frac(frac((SV_Position.y * 0.005837149918079376f) + (SV_Position.x * 0.0671105608344078f)) * 52.98291778564453f);
         float _435 = _422 * 2.0f;
-        float _439 = (((_434 * _435) + _118) * fDistortionCoef) + 1.0f;
+        float _439 = ((_434 * _435) * fDistortionCoef) + (_118 * custom_distortion_coef) + 1.0f;
         float4 _444 = RE_POSTPROCESS_Color.Sample(BilinearClamp, float2(((_439 * _121) + 0.5f), ((_439 * _123) + 0.5f)));
-        float _450 = ((((_434 + 0.125f) * _435) + _118) * fDistortionCoef) + 1.0f;
+        float _450 = (((_434 + 0.125f) * _435) * fDistortionCoef) + (_118 * custom_distortion_coef) + 1.0f;
         float4 _455 = RE_POSTPROCESS_Color.Sample(BilinearClamp, float2(((_450 * _121) + 0.5f), ((_450 * _123) + 0.5f)));
-        float _462 = ((((_434 + 0.25f) * _435) + _118) * fDistortionCoef) + 1.0f;
+        float _462 = (((_434 + 0.25f) * _435) * fDistortionCoef) + (_118 * custom_distortion_coef) + 1.0f;
         float4 _467 = RE_POSTPROCESS_Color.Sample(BilinearClamp, float2(((_462 * _121) + 0.5f), ((_462 * _123) + 0.5f)));
-        float _476 = ((((_434 + 0.375f) * _435) + _118) * fDistortionCoef) + 1.0f;
+        float _476 = (((_434 + 0.375f) * _435) * fDistortionCoef) + (_118 * custom_distortion_coef) + 1.0f;
         float4 _481 = RE_POSTPROCESS_Color.Sample(BilinearClamp, float2(((_476 * _121) + 0.5f), ((_476 * _123) + 0.5f)));
-        float _490 = ((((_434 + 0.5f) * _435) + _118) * fDistortionCoef) + 1.0f;
+        float _490 = (((_434 + 0.5f) * _435) * fDistortionCoef) + (_118 * custom_distortion_coef) + 1.0f;
         float4 _495 = RE_POSTPROCESS_Color.Sample(BilinearClamp, float2(((_490 * _121) + 0.5f), ((_490 * _123) + 0.5f)));
-        float _501 = ((((_434 + 0.625f) * _435) + _118) * fDistortionCoef) + 1.0f;
+        float _501 = (((_434 + 0.625f) * _435) * fDistortionCoef) + (_118 * custom_distortion_coef) + 1.0f;
         float4 _506 = RE_POSTPROCESS_Color.Sample(BilinearClamp, float2(((_501 * _121) + 0.5f), ((_501 * _123) + 0.5f)));
-        float _514 = ((((_434 + 0.75f) * _435) + _118) * fDistortionCoef) + 1.0f;
+        float _514 = (((_434 + 0.75f) * _435) * fDistortionCoef) + (_118 * custom_distortion_coef) + 1.0f;
         float4 _519 = RE_POSTPROCESS_Color.Sample(BilinearClamp, float2(((_514 * _121) + 0.5f), ((_514 * _123) + 0.5f)));
-        float _534 = ((((_434 + 0.875f) * _435) + _118) * fDistortionCoef) + 1.0f;
+        float _534 = (((_434 + 0.875f) * _435) * fDistortionCoef) + (_118 * custom_distortion_coef) + 1.0f;
         float4 _539 = RE_POSTPROCESS_Color.Sample(BilinearClamp, float2(((_534 * _121) + 0.5f), ((_534 * _123) + 0.5f)));
-        float _546 = ((((_434 + 1.0f) * _435) + _118) * fDistortionCoef) + 1.0f;
+        float _546 = (((_434 + 1.0f) * _435) * fDistortionCoef) + (_118 * custom_distortion_coef) + 1.0f;
         float4 _551 = RE_POSTPROCESS_Color.Sample(BilinearClamp, float2(((_546 * _121) + 0.5f), ((_546 * _123) + 0.5f)));
         float _554 = _99 * 0.3199999928474426f;
         _1180 = ((((_455.x + _444.x) + (_467.x * 0.75f)) + (_481.x * 0.375f)) * _554);
         _1181 = ((_99 * 0.3636363744735718f) * ((((_506.y + _481.y) * 0.625f) + _495.y) + ((_519.y + _467.y) * 0.25f)));
         _1182 = (((((_519.z * 0.75f) + (_506.z * 0.375f)) + _539.z) + _551.z) * _554);
-        _1183 = fDistortionCoef;
+        _1183 = custom_distortion_coef;
         _1184 = 0.0f;
         _1185 = 0.0f;
         _1186 = 0.0f;
         _1187 = 0.0f;
-        _1188 = fCorrectCoef;
+        _1188 = custom_correct_coef;
       } else {
-        float _560 = _422 + _118;
-        float _562 = (_560 * fDistortionCoef) + 1.0f;
-        float _569 = ((_560 + _422) * fDistortionCoef) + 1.0f;
+        float _562 = (_422 * fDistortionCoef) + (_118 * custom_distortion_coef) + 1.0f;
+        float _569 = ((_422 * 2.0f) * fDistortionCoef) + (_118 * custom_distortion_coef) + 1.0f;
         float4 _574 = RE_POSTPROCESS_Color.Sample(BilinearClamp, float2(_125, _126));
         float4 _577 = RE_POSTPROCESS_Color.Sample(BilinearClamp, float2(((_562 * _121) + 0.5f), ((_562 * _123) + 0.5f)));
         float4 _580 = RE_POSTPROCESS_Color.Sample(BilinearClamp, float2(((_569 * _121) + 0.5f), ((_569 * _123) + 0.5f)));
         _1180 = (_574.x * _99);
         _1181 = (_577.y * _99);
         _1182 = (_580.z * _99);
-        _1183 = fDistortionCoef;
+        _1183 = custom_distortion_coef;
         _1184 = 0.0f;
         _1185 = 0.0f;
         _1186 = 0.0f;
         _1187 = 0.0f;
-        _1188 = fCorrectCoef;
+        _1188 = custom_correct_coef;
       }
     }
   } else {
