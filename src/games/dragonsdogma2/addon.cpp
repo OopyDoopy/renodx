@@ -206,7 +206,7 @@ renodx::utils::settings::Settings settings = {
     new renodx::utils::settings::Setting{
         .key = "ColorGradeAttenuation",
         .binding = &RENODX_TONE_MAP_ATTENUATION,
-        .default_value = 25.f,
+        .default_value = 50.f,
         .label = "Attenuation",
         .section = "Tone Mapping",
         .tooltip = "Controls highlight desaturation / inset strength.",
@@ -788,7 +788,7 @@ void OnPresetOff() {
   renodx::utils::settings::UpdateSetting("SceneGradeLUTStrength", 100.f);
   renodx::utils::settings::UpdateSetting("SceneGradeLUTScaling", 100.f);
   renodx::utils::settings::UpdateSetting("SceneGradeLUTScalingTarget", 1.f);
-  renodx::utils::settings::UpdateSetting("ColorGradeAttenuation", 25.f);
+  renodx::utils::settings::UpdateSetting("ColorGradeAttenuation", 50.f);
   renodx::utils::settings::UpdateSetting("ColorGradeExposure", 1.f);
   renodx::utils::settings::UpdateSetting("ColorGradeHighlights", 50.f);
   renodx::utils::settings::UpdateSetting("ColorGradeShadows", 50.f);
@@ -848,7 +848,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       renodx::utils::random::binds.push_back(&shader_injection.custom_random);  // film grain
       if (!initialized) {
         renodx::mods::shader::allow_multiple_push_constants = true;
-        renodx::mods::shader::use_root_signature_cbv = true;
+        renodx::mods::shader::use_root_signature_cbv = false; // Setting true breaks compatibilty with johein's mod
         renodx::mods::shader::expected_constant_buffer_space = 50;
         renodx::mods::shader::expected_constant_buffer_index = 13;
 
